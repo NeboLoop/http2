@@ -567,6 +567,29 @@ func (sc *serverConn) handleStreams() {
 		return true
 	}
 
+	// refused is a refused stream whose header block has not ended yet.
+	var refused *Stream
+
+	// decodeRefused decodes a header block fragment of a refused stream and
+	// drops the fields: RFC 9113 §4.3, every header block is processed, so
+	// the HPACK context stays in step. The stream is released with the
+	// fragment that ends the block.
+	decodeRefused := func(strm *Stream, fr *FrameHeader) {
+		err := sc.handleHeaderFrame(strm, fr)
+		if err == nil && !fr.Flags().Has(FlagEndHeaders) {
+			refused = strm
+			return
+		}
+
+		if err != nil {
+			sc.writeError(strm, err)
+		}
+
+		refused = nil
+		ctxPool.Put(strm.ctx)
+		streamPool.Put(strm)
+	}
+
 loop:
 	for {
 		select {
@@ -663,6 +686,11 @@ loop:
 				// the lastID watermark instead of a closed-streams map
 				// keeps memory flat on long-lived connections.
 				if fr.Stream() <= sc.lastID {
+					if refused != nil && refused.ID() == fr.Stream() && fr.Type() == FrameContinuation {
+						decodeRefused(refused, fr)
+						continue
+					}
+
 					switch fr.Type() {
 					case FrameData:
 						if !sc.takeConnRecv(fr.Len()) {
@@ -713,6 +741,12 @@ loop:
 					}
 
 					sc.writeReset(fr.Stream(), RefusedStreamError)
+
+					if fr.Type() == FrameHeaders {
+						strm = NewStream(fr.Stream(), 0)
+						sc.createStream(sc.c, FrameHeaders, strm)
+						decodeRefused(strm, fr)
+					}
 
 					continue
 				}
