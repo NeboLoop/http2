@@ -139,7 +139,9 @@ var (
 		ProtocolError, "unknown frame type")
 	ErrMissingBytes = NewError(
 		ProtocolError, "missing payload bytes. Need more")
-	ErrPayloadExceeds = NewError(
+	// ErrPayloadExceeds is a connection error (RFC 9113 §4.2): the frame's
+	// payload is not read, so nothing after it can be.
+	ErrPayloadExceeds = NewGoAwayError(
 		FrameSizeError, "FrameHeader payload exceeds the negotiated maximum size")
 	ErrCompression = NewGoAwayError(
 		CompressionError, "Compression error")

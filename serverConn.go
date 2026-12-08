@@ -342,17 +342,20 @@ func (sc *serverConn) readLoop() (err error) {
 	inHeaderBlock := false
 
 	for err == nil {
-		fr, err = ReadFrameFromWithSize(sc.br, sc.clientS.frameSize)
+		// RFC 9113 §4.2: what the client may send is bounded by the
+		// server's own SETTINGS_MAX_FRAME_SIZE.
+		fr, err = ReadFrameFromWithSize(sc.br, sc.st.MaxFrameSize())
 		if err != nil {
 			if errors.Is(err, ErrUnknownFrameType) {
 				// RFC 9113 §4.1 and §5.5: a frame of an unknown type is
 				// ignored (its payload was read past), except inside a
 				// header block, where only CONTINUATION may come (§6.10).
 				if inHeaderBlock {
-					sc.writeGoAway(ProtocolError, "unknown frame type inside a header block", false)
+					err = NewGoAwayError(ProtocolError, "unknown frame type inside a header block")
+				} else {
+					err = nil
 				}
 
-				err = nil
 				continue
 			}
 
@@ -364,12 +367,12 @@ func (sc *serverConn) readLoop() (err error) {
 		}
 
 		if fr.Stream() != 0 {
-			err := sc.checkFrameWithStream(fr)
-			if err != nil {
-				sc.writeError(nil, err)
-			} else {
-				sc.reader <- fr
+			if err = sc.checkFrameWithStream(fr); err != nil {
+				ReleaseFrameHeader(fr)
+				break
 			}
+
+			sc.reader <- fr
 
 			continue
 		}
@@ -384,9 +387,8 @@ func (sc *serverConn) readLoop() (err error) {
 		case FrameWindowUpdate:
 			win := int64(fr.Body().(*WindowUpdate).Increment())
 			if win == 0 {
-				sc.writeGoAway(ProtocolError, "window increment of 0", false)
-				// return
-				continue
+				err = NewGoAwayError(ProtocolError, "window increment of 0")
+				break
 			}
 
 			sc.fcMu.Lock()
@@ -395,7 +397,7 @@ func (sc *serverConn) readLoop() (err error) {
 			sc.fcMu.Unlock()
 
 			if overflow {
-				sc.writeGoAway(FlowControlError, "window is above limits", false)
+				err = NewGoAwayError(FlowControlError, "window is above limits")
 			} else {
 				sc.fcCond.Broadcast()
 			}
@@ -412,10 +414,18 @@ func (sc *serverConn) readLoop() (err error) {
 				err = fmt.Errorf("goaway: %s: %s", ga.Code(), ga.Data())
 			}
 		default:
-			sc.writeGoAway(ProtocolError, "invalid frame", false)
+			err = NewGoAwayError(ProtocolError, "invalid frame")
 		}
 
 		ReleaseFrameHeader(fr)
+	}
+
+	// RFC 9113 §5.4.1: a connection error is answered with a GOAWAY, and the
+	// connection closes once it is written (writeLoop). Nothing more is
+	// read: the rest of the input is discarded until then.
+	if connErr := (Error{}); errors.As(err, &connErr) && connErr.frameType == FrameGoAway {
+		sc.writeError(nil, err)
+		_, _ = io.Copy(io.Discard, sc.br)
 	}
 
 	return
@@ -557,6 +567,29 @@ func (sc *serverConn) handleStreams() {
 		return true
 	}
 
+	// refused is a refused stream whose header block has not ended yet.
+	var refused *Stream
+
+	// decodeRefused decodes a header block fragment of a refused stream and
+	// drops the fields: RFC 9113 §4.3, every header block is processed, so
+	// the HPACK context stays in step. The stream is released with the
+	// fragment that ends the block.
+	decodeRefused := func(strm *Stream, fr *FrameHeader) {
+		err := sc.handleHeaderFrame(strm, fr)
+		if err == nil && !fr.Flags().Has(FlagEndHeaders) {
+			refused = strm
+			return
+		}
+
+		if err != nil {
+			sc.writeError(strm, err)
+		}
+
+		refused = nil
+		ctxPool.Put(strm.ctx)
+		streamPool.Put(strm)
+	}
+
 loop:
 	for {
 		select {
@@ -653,6 +686,11 @@ loop:
 				// the lastID watermark instead of a closed-streams map
 				// keeps memory flat on long-lived connections.
 				if fr.Stream() <= sc.lastID {
+					if refused != nil && refused.ID() == fr.Stream() && fr.Type() == FrameContinuation {
+						decodeRefused(refused, fr)
+						continue
+					}
+
 					switch fr.Type() {
 					case FrameData:
 						if !sc.takeConnRecv(fr.Len()) {
@@ -663,14 +701,14 @@ loop:
 					case FramePriority, FrameResetStream, FrameWindowUpdate:
 						// ignore
 					default:
-						sc.writeGoAway(StreamClosedError, "frame on closed stream", true)
+						sc.writeGoAway(StreamClosedError, "frame on closed stream", false)
 					}
 
 					continue
 				}
 
 				if fr.Type() == FrameResetStream {
-					sc.writeGoAway(ProtocolError, "RST_STREAM on idle stream", true)
+					sc.writeGoAway(ProtocolError, "RST_STREAM on idle stream", false)
 					continue
 				}
 
@@ -703,6 +741,12 @@ loop:
 					}
 
 					sc.writeReset(fr.Stream(), RefusedStreamError)
+
+					if fr.Type() == FrameHeaders {
+						strm = NewStream(fr.Stream(), 0)
+						sc.createStream(sc.c, FrameHeaders, strm)
+						decodeRefused(strm, fr)
+					}
 
 					continue
 				}
@@ -867,8 +911,10 @@ func (sc *serverConn) writeReset(strm uint32, code ErrorCode) {
 
 // writeGoAway closes the connection with a GOAWAY naming the last stream the
 // server opened (lastID). A client retries only the streams above it, which
-// were never processed (RFC 9113 §6.8). With drain, the streams up to it
-// still finish before the connection closes; without, it closes at once.
+// were never processed (RFC 9113 §6.8). A GOAWAY with an error code is a
+// connection error: the connection closes once it is written (§5.4.1).
+// A NO_ERROR GOAWAY with drain lets the streams up to lastID finish before
+// the connection closes; without drain, it closes at once.
 func (sc *serverConn) writeGoAway(code ErrorCode, message string, drain bool) {
 	// Closed before lastID is read: handleStreams records a new stream in
 	// lastID before it checks for a GOAWAY, so every stream it goes on to
@@ -910,7 +956,7 @@ func (sc *serverConn) writeError(strm *Stream, err error) {
 
 	switch streamErr.frameType {
 	case FrameGoAway:
-		sc.writeGoAway(streamErr.Code(), streamErr.Error(), strm != nil)
+		sc.writeGoAway(streamErr.Code(), streamErr.Error(), false)
 	case FrameResetStream:
 		sc.writeReset(strm.ID(), streamErr.Code())
 	}
@@ -925,18 +971,31 @@ func handleState(fr *FrameHeader, strm *Stream) {
 		strm.SetState(StreamStateClosed)
 	}
 
+	// RFC 9113 §6.2: the END_STREAM of a HEADERS frame takes effect when its
+	// header block ends, with the CONTINUATION that carries END_HEADERS.
+	endStream := fr.Flags().Has(FlagEndStream)
+	switch fr.Type() {
+	case FrameHeaders:
+		if !fr.Flags().Has(FlagEndHeaders) {
+			strm.endStreamPending = endStream
+			endStream = false
+		}
+	case FrameContinuation:
+		endStream = strm.endStreamPending && fr.Flags().Has(FlagEndHeaders)
+	}
+
 	switch strm.State() {
 	case StreamStateIdle:
 		if fr.Type() == FrameHeaders {
 			strm.SetState(StreamStateOpen)
-			if fr.Flags().Has(FlagEndStream) {
+			if endStream {
 				strm.SetState(StreamStateHalfClosed)
 			}
 		} // TODO: else push promise ...
 	case StreamStateReserved:
 		// TODO: ...
 	case StreamStateOpen:
-		if fr.Flags().Has(FlagEndStream) {
+		if endStream {
 			strm.SetState(StreamStateHalfClosed)
 		} else if fr.Type() == FrameResetStream {
 			strm.SetState(StreamStateClosed)
@@ -1620,8 +1679,12 @@ func (sc *serverConn) writeLoop() {
 	buffered := 0
 
 	for fr := range sc.writer {
+		// RFC 9113 §5.4.1: after the GOAWAY for a connection error, the
+		// connection closes.
+		connErr := fr.Type() == FrameGoAway && fr.Body().(*GoAway).Code() != NoError
+
 		_, err := fr.WriteTo(sc.bw)
-		if err == nil && (len(sc.writer) == 0 || buffered > 10) {
+		if err == nil && (connErr || len(sc.writer) == 0 || buffered > 10) {
 			err = sc.bw.Flush()
 			buffered = 0
 		} else if err == nil {
@@ -1630,12 +1693,16 @@ func (sc *serverConn) writeLoop() {
 
 		ReleaseFrameHeader(fr)
 
-		if err != nil {
-			sc.logger.Printf("ERROR: writeLoop: %s\n", err)
+		if err != nil || connErr {
+			if err != nil {
+				sc.logger.Printf("ERROR: writeLoop: %s\n", err)
+			} else {
+				_ = sc.c.Close()
+			}
 
-			// The connection is dead, but senders may still be pushing
-			// frames. Keep draining until the writer is closed so they
-			// never block on a full channel that nothing consumes.
+			// The connection is dead or closed, but senders may still be
+			// pushing frames. Keep draining until the writer is closed so
+			// they never block on a full channel that nothing consumes.
 			for fr := range sc.writer {
 				ReleaseFrameHeader(fr)
 			}

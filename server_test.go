@@ -123,68 +123,28 @@ func testIssue52(t *testing.T) {
 	c.writeFrame(h3)
 	c.writeFrame(h4)
 
+	// The server may have closed the connection already (below): the
+	// bodies are sent as far as it goes.
 	for _, h := range []*FrameHeader{h1, h2} {
-		err = writeData(c.bw, h, msg)
-		if err != nil {
-			t.Fatal(err)
-		}
-
-		c.bw.Flush()
-	}
-
-	// expect GOAWAY then RESET, followed by the responses for streams 3 and
-	// 9. Handlers run concurrently, so responses of different streams may
-	// interleave — only per-stream HEADERS-before-DATA order is guaranteed.
-	for _, next := range []FrameType{FrameGoAway, FrameResetStream} {
-		fr, err := c.readNext()
-		if err != nil {
-			t.Fatal(err)
-		}
-
-		if fr.Type() != next {
-			t.Fatalf("unexpected frame type: %s <> %s", next, fr.Type())
-		}
-
-		if fr.Type() == FrameResetStream {
-			rst := fr.Body().(*RstStream)
-			if rst.Code() != RefusedStreamError {
-				t.Fatalf("expected RefusedStreamError, got %s", rst.Code())
-			}
+		if writeData(c.bw, h, msg) != nil || c.bw.Flush() != nil {
+			break
 		}
 	}
 
-	sawHeaders := make(map[uint32]bool)
-	sawData := make(map[uint32]bool)
-
-	for i := 0; i < 4; i++ {
-		fr, err := c.readNext()
-		if err != nil {
-			t.Fatal(err)
-		}
-
-		id := fr.Stream()
-		if id != 3 && id != 9 {
-			t.Fatalf("frame on unexpected stream %d", id)
-		}
-
-		switch fr.Type() {
-		case FrameHeaders:
-			if sawHeaders[id] {
-				t.Fatalf("duplicate HEADERS on stream %d", id)
-			}
-			sawHeaders[id] = true
-		case FrameData:
-			if !sawHeaders[id] {
-				t.Fatalf("DATA before HEADERS on stream %d", id)
-			}
-			sawData[id] = true
-		default:
-			t.Fatalf("unexpected frame type %s on stream %d", fr.Type(), id)
-		}
+	// HEADERS on stream 7, below the open stream 9, is a connection error:
+	// a GOAWAY naming stream 9, then the connection closes (RFC 9113
+	// §5.4.1) without the responses of streams 3 and 9.
+	fr, err := c.readNext()
+	if err != nil {
+		t.Fatal(err)
 	}
 
-	if !sawData[3] || !sawData[9] {
-		t.Fatal("missing response DATA for stream 3 and/or 9")
+	if fr.Type() != FrameGoAway {
+		t.Fatalf("unexpected frame type: %s <> %s", FrameGoAway, fr.Type())
+	}
+
+	if ga := fr.Body().(*GoAway); ga.Stream() != 9 {
+		t.Fatalf("GOAWAY names stream %d, want 9", ga.Stream())
 	}
 
 	_, err = c.readNext()
