@@ -193,8 +193,13 @@ func (f *FrameHeader) readFrom(br *bufio.Reader) (int64, error) {
 		return 0, err
 	}
 
-	if f.kind > FrameContinuation {
-		_, _ = br.Discard(f.length)
+	// FrameType is signed: types 0x80-0xff read as negative.
+	if f.kind < FrameData || f.kind > FrameContinuation {
+		// Read past the payload, so the next frame starts where it should.
+		if _, err = br.Discard(f.length); err != nil {
+			return 0, err
+		}
+
 		return 0, ErrUnknownFrameType
 	}
 	f.fr = AcquireFrame(f.kind)
