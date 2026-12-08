@@ -927,18 +927,31 @@ func handleState(fr *FrameHeader, strm *Stream) {
 		strm.SetState(StreamStateClosed)
 	}
 
+	// RFC 9113 §6.2: the END_STREAM of a HEADERS frame takes effect when its
+	// header block ends, with the CONTINUATION that carries END_HEADERS.
+	endStream := fr.Flags().Has(FlagEndStream)
+	switch fr.Type() {
+	case FrameHeaders:
+		if !fr.Flags().Has(FlagEndHeaders) {
+			strm.endStreamPending = endStream
+			endStream = false
+		}
+	case FrameContinuation:
+		endStream = strm.endStreamPending && fr.Flags().Has(FlagEndHeaders)
+	}
+
 	switch strm.State() {
 	case StreamStateIdle:
 		if fr.Type() == FrameHeaders {
 			strm.SetState(StreamStateOpen)
-			if fr.Flags().Has(FlagEndStream) {
+			if endStream {
 				strm.SetState(StreamStateHalfClosed)
 			}
 		} // TODO: else push promise ...
 	case StreamStateReserved:
 		// TODO: ...
 	case StreamStateOpen:
-		if fr.Flags().Has(FlagEndStream) {
+		if endStream {
 			strm.SetState(StreamStateHalfClosed)
 		} else if fr.Type() == FrameResetStream {
 			strm.SetState(StreamStateClosed)
