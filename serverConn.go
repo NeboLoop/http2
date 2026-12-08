@@ -41,7 +41,10 @@ type serverConn struct {
 	enc HPACK
 	dec HPACK
 
-	// last valid ID used as a reference for new IDs
+	// lastID is the highest stream a HEADERS frame opened: the reference for
+	// new IDs, and the last stream every GOAWAY names. Written by
+	// handleStreams only (atomically: writeGoAway reads it from any
+	// goroutine).
 	lastID uint32
 
 	// Send-side flow control (server -> client). All guarded by fcMu;
@@ -152,7 +155,7 @@ func (sc *serverConn) closeIdleConn() {
 		return
 	}
 
-	sc.writeGoAway(0, NoError, "connection has been idle for a long time")
+	sc.writeGoAway(NoError, "connection has been idle for a long time", false)
 	if sc.debug {
 		sc.logger.Printf("Connection is idle. Closing\n")
 	}
@@ -334,16 +337,30 @@ func (sc *serverConn) readLoop() (err error) {
 
 	var fr *FrameHeader
 
+	// inHeaderBlock is set between a HEADERS frame without END_HEADERS and
+	// the CONTINUATION that ends its header block.
+	inHeaderBlock := false
+
 	for err == nil {
 		fr, err = ReadFrameFromWithSize(sc.br, sc.clientS.frameSize)
 		if err != nil {
 			if errors.Is(err, ErrUnknownFrameType) {
-				sc.writeGoAway(0, ProtocolError, "unknown frame type")
+				// RFC 9113 §4.1 and §5.5: a frame of an unknown type is
+				// ignored (its payload was read past), except inside a
+				// header block, where only CONTINUATION may come (§6.10).
+				if inHeaderBlock {
+					sc.writeGoAway(ProtocolError, "unknown frame type inside a header block", false)
+				}
+
 				err = nil
 				continue
 			}
 
 			break
+		}
+
+		if fr.Type() == FrameHeaders || fr.Type() == FrameContinuation {
+			inHeaderBlock = !fr.Flags().Has(FlagEndHeaders)
 		}
 
 		if fr.Stream() != 0 {
@@ -367,7 +384,7 @@ func (sc *serverConn) readLoop() (err error) {
 		case FrameWindowUpdate:
 			win := int64(fr.Body().(*WindowUpdate).Increment())
 			if win == 0 {
-				sc.writeGoAway(0, ProtocolError, "window increment of 0")
+				sc.writeGoAway(ProtocolError, "window increment of 0", false)
 				// return
 				continue
 			}
@@ -378,7 +395,7 @@ func (sc *serverConn) readLoop() (err error) {
 			sc.fcMu.Unlock()
 
 			if overflow {
-				sc.writeGoAway(0, FlowControlError, "window is above limits")
+				sc.writeGoAway(FlowControlError, "window is above limits", false)
 			} else {
 				sc.fcCond.Broadcast()
 			}
@@ -395,7 +412,7 @@ func (sc *serverConn) readLoop() (err error) {
 				err = fmt.Errorf("goaway: %s: %s", ga.Code(), ga.Data())
 			}
 		default:
-			sc.writeGoAway(0, ProtocolError, "invalid frame")
+			sc.writeGoAway(ProtocolError, "invalid frame", false)
 		}
 
 		ReleaseFrameHeader(fr)
@@ -639,22 +656,37 @@ loop:
 					switch fr.Type() {
 					case FrameData:
 						if !sc.takeConnRecv(fr.Len()) {
-							sc.writeGoAway(0, FlowControlError, "connection window exceeded")
+							sc.writeGoAway(FlowControlError, "connection window exceeded", false)
 							continue
 						}
 						sc.creditConn(fr.Len())
 					case FramePriority, FrameResetStream, FrameWindowUpdate:
 						// ignore
 					default:
-						sc.writeGoAway(fr.Stream(), StreamClosedError, "frame on closed stream")
+						sc.writeGoAway(StreamClosedError, "frame on closed stream", true)
 					}
 
 					continue
 				}
 
 				if fr.Type() == FrameResetStream {
-					sc.writeGoAway(fr.Stream(), ProtocolError, "RST_STREAM on idle stream")
+					sc.writeGoAway(ProtocolError, "RST_STREAM on idle stream", true)
 					continue
+				}
+
+				// RFC(5.1.1):
+				//
+				// The identifier of a newly established stream MUST be numerically
+				// greater than all streams that the initiating endpoint has opened
+				// or reserved. This governs streams that are opened using a
+				// HEADERS frame and streams that are reserved using PUSH_PROMISE.
+				//
+				// Recorded before the GOAWAY check below: writeGoAway marks
+				// the connection closed before it reads lastID, so a new
+				// stream is either refused here or named in the GOAWAY.
+				if fr.Type() == FrameHeaders {
+					atomic.StoreUint32(&sc.lastID, fr.Stream())
+					isClosing = atomic.LoadInt32((*int32)(&sc.state)) == int32(connStateClosed)
 				}
 
 				// if the client has more open streams than the maximum allowed OR
@@ -680,16 +712,9 @@ loop:
 				strm = NewStream(fr.Stream(), 0)
 				strms = append(strms, strm)
 
-				// RFC(5.1.1):
-				//
-				// The identifier of a newly established stream MUST be numerically
-				// greater than all streams that the initiating endpoint has opened
-				// or reserved. This governs streams that are opened using a
-				// HEADERS frame and streams that are reserved using PUSH_PROMISE.
 				if fr.Type() == FrameHeaders {
 					atomic.AddInt32(&sc.openSlots, 1)
 					atomic.AddInt32(&sc.activeStreams, 1)
-					sc.lastID = fr.Stream()
 				}
 
 				sc.createStream(sc.c, fr.Type(), strm)
@@ -840,12 +865,22 @@ func (sc *serverConn) writeReset(strm uint32, code ErrorCode) {
 	}
 }
 
-func (sc *serverConn) writeGoAway(strm uint32, code ErrorCode, message string) {
+// writeGoAway closes the connection with a GOAWAY naming the last stream the
+// server opened (lastID). A client retries only the streams above it, which
+// were never processed (RFC 9113 §6.8). With drain, the streams up to it
+// still finish before the connection closes; without, it closes at once.
+func (sc *serverConn) writeGoAway(code ErrorCode, message string, drain bool) {
+	// Closed before lastID is read: handleStreams records a new stream in
+	// lastID before it checks for a GOAWAY, so every stream it goes on to
+	// serve is named here.
+	atomic.StoreInt32((*int32)(&sc.state), int32(connStateClosed))
+	last := atomic.LoadUint32(&sc.lastID)
+
 	ga := AcquireFrame(FrameGoAway).(*GoAway)
 
 	fr := AcquireFrameHeader()
 
-	ga.SetStream(strm)
+	ga.SetStream(last)
 	ga.SetCode(code)
 	ga.SetData([]byte(message))
 
@@ -853,16 +888,14 @@ func (sc *serverConn) writeGoAway(strm uint32, code ErrorCode, message string) {
 
 	sc.push(fr)
 
-	if strm != 0 {
-		atomic.StoreUint32(&sc.closeRef, sc.lastID)
+	if drain {
+		atomic.StoreUint32(&sc.closeRef, last)
 	}
-
-	atomic.StoreInt32((*int32)(&sc.state), int32(connStateClosed))
 
 	if sc.debug {
 		sc.logger.Printf(
 			"%s: GoAway(stream=%d, code=%s): %s\n",
-			sc.c.RemoteAddr(), strm, code, message,
+			sc.c.RemoteAddr(), last, code, message,
 		)
 	}
 }
@@ -877,11 +910,7 @@ func (sc *serverConn) writeError(strm *Stream, err error) {
 
 	switch streamErr.frameType {
 	case FrameGoAway:
-		if strm == nil {
-			sc.writeGoAway(0, streamErr.Code(), streamErr.Error())
-		} else {
-			sc.writeGoAway(strm.ID(), streamErr.Code(), streamErr.Error())
-		}
+		sc.writeGoAway(streamErr.Code(), streamErr.Error(), strm != nil)
 	case FrameResetStream:
 		sc.writeReset(strm.ID(), streamErr.Code())
 	}
