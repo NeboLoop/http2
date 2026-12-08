@@ -91,6 +91,10 @@ func (s *Server) ServeConn(c net.Conn) error {
 	sc.st.SetMaxWindowSize(uint32(sc.maxWindow))
 	sc.st.SetMaxConcurrentStreams(uint32(s.cnf.MaxConcurrentStreams))
 
+	// RFC 9113 §6.5.2: a setting the client never sends keeps its initial
+	// value (initial window 65,535, max frame size 16,384, ...).
+	sc.clientS.Reset()
+
 	if err := sc.Handshake(); err != nil {
 		return err
 	}
