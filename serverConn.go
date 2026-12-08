@@ -342,7 +342,9 @@ func (sc *serverConn) readLoop() (err error) {
 	inHeaderBlock := false
 
 	for err == nil {
-		fr, err = ReadFrameFromWithSize(sc.br, sc.clientS.frameSize)
+		// RFC 9113 §4.2: what the client may send is bounded by the
+		// server's own SETTINGS_MAX_FRAME_SIZE.
+		fr, err = ReadFrameFromWithSize(sc.br, sc.st.MaxFrameSize())
 		if err != nil {
 			if errors.Is(err, ErrUnknownFrameType) {
 				// RFC 9113 §4.1 and §5.5: a frame of an unknown type is
