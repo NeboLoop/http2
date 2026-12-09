@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/dgrr/http2/http2utils"
+	xhpack "golang.org/x/net/http2/hpack"
 )
 
 var hfs = []*HeaderField{
@@ -758,4 +759,150 @@ func hexComparison(b, r []byte) (s string) {
 		s += fmt.Sprintf("%x", r[i]) + " "
 	}
 	return
+}
+
+// RFC 7541 section 5.1: a value below 2^N-1 fits in the prefix; any other
+// value fills the prefix and is followed by value-(2^N-1) in 7-bit groups,
+// also when that remainder is zero.
+func TestHPACKIntRoundTrip(t *testing.T) {
+	for bits := uint8(1); bits <= 8; bits++ {
+		max := uint64(1)<<bits - 1
+		for _, n := range []uint64{0, max - 1, max, max + 1, max + 127, max + 128, 1<<32 + 12345} {
+			b := appendInt(nil, bits, n)
+
+			wantLen := 1
+			if n >= max {
+				wantLen = 2
+				for r := n - max; r >= 128; r >>= 7 {
+					wantLen++
+				}
+			}
+			if len(b) != wantLen {
+				t.Fatalf("prefix %d, value %d: got %d bytes (%v). Expects %d", bits, n, len(b), b, wantLen)
+			}
+
+			// a trailing byte proves the decoder stops where the encoder did.
+			rest, got := readInt(int(bits), append(b, 0xAA))
+			if got != n || len(rest) != 1 || rest[0] != 0xAA {
+				t.Fatalf("prefix %d, value %d: read %d, %d bytes left. Encoded %v", bits, n, got, len(rest), b)
+			}
+		}
+	}
+}
+
+// https://tools.ietf.org/html/rfc7541#appendix-C.1
+func TestHPACKAppendIntRFCExamples(t *testing.T) {
+	for _, c := range []struct {
+		bits uint8
+		n    uint64
+		want []byte
+	}{
+		{5, 10, []byte{10}},
+		{5, 1337, []byte{31, 154, 10}},
+		{8, 42, []byte{42}},
+		{5, 31, []byte{31, 0}},
+		{7, 127, []byte{127, 0}},
+	} {
+		if got := appendInt(nil, c.bits, c.n); !bytes.Equal(got, c.want) {
+			t.Fatalf("prefix %d, value %d: got %v. Expects %v", c.bits, c.n, got, c.want)
+		}
+	}
+}
+
+// decodeBoth reads the header block b with this package's decoder and with
+// golang.org/x/net/http2/hpack and checks both return fields (key, value pairs).
+func decodeBoth(t *testing.T, b []byte, fields []string) {
+	t.Helper()
+
+	hp := AcquireHPACK()
+	defer ReleaseHPACK(hp)
+
+	rest := b
+	for i := 0; i < len(fields); i += 2 {
+		hf := AcquireHeaderField()
+		var err error
+		rest, err = hp.Next(hf, rest)
+		if err != nil {
+			t.Fatalf("field %d: %s", i/2, err)
+		}
+		if hf.Key() != fields[i] || hf.Value() != fields[i+1] {
+			t.Fatalf("field %d: got %s: %s. Expects %s: %s", i/2, hf.Key(), hf.Value(), fields[i], fields[i+1])
+		}
+		ReleaseHeaderField(hf)
+	}
+	if len(rest) != 0 {
+		t.Fatalf("%d bytes left after %d fields", len(rest), len(fields)/2)
+	}
+
+	got, err := xhpack.NewDecoder(defaultHeaderTableSize, nil).DecodeFull(b)
+	if err != nil {
+		t.Fatalf("x/net hpack: %s", err)
+	}
+	if len(got) != len(fields)/2 {
+		t.Fatalf("x/net hpack: got %d fields. Expects %d", len(got), len(fields)/2)
+	}
+	for i, f := range got {
+		if f.Name != fields[i*2] || f.Value != fields[i*2+1] {
+			t.Fatalf("x/net hpack field %d: got %s: %s. Expects %s: %s", i, f.Name, f.Value, fields[i*2], fields[i*2+1])
+		}
+	}
+}
+
+// A string whose encoded length is 127 fills the 7-bit length prefix.
+func TestHPACKStringLengthAtPrefixMax(t *testing.T) {
+	for _, huffman := range []bool{true, false} {
+		for _, size := range []int{126, 127, 128} {
+			value := bytes.Repeat([]byte("a"), size)
+			for huffman && len(HuffmanEncode(nil, value)) != size {
+				value = append(value, 'a')
+			}
+
+			for _, store := range []bool{true, false} {
+				hp := AcquireHPACK()
+				hp.DisableCompression = !huffman
+
+				hf := AcquireHeaderField()
+				hf.Set("location", string(value))
+				// a field after it shows the block is still in step.
+				next := AcquireHeaderField()
+				next.Set("x-after", "ok")
+
+				b := hp.AppendHeader(nil, hf, store)
+				b = hp.AppendHeader(b, next, store)
+
+				t.Run(fmt.Sprintf("huffman=%v/size=%d/store=%v", huffman, size, store), func(t *testing.T) {
+					decodeBoth(t, b, []string{"location", string(value), "x-after", "ok"})
+				})
+
+				ReleaseHeaderField(hf)
+				ReleaseHeaderField(next)
+				ReleaseHPACK(hp)
+			}
+		}
+	}
+}
+
+// Indexes that fill their prefix: static index 15 as a name with a 4-bit
+// prefix, and dynamic index 127 as an indexed field with a 7-bit prefix.
+func TestHPACKIndexAtPrefixMax(t *testing.T) {
+	hp := AcquireHPACK()
+	defer ReleaseHPACK(hp)
+
+	hf := AcquireHeaderField()
+	defer ReleaseHeaderField(hf)
+
+	hf.Set("accept-charset", "utf-8")
+	decodeBoth(t, hp.AppendHeader(nil, hf, false), []string{"accept-charset", "utf-8"})
+
+	var b []byte
+	var fields []string
+	for round := 0; round < 2; round++ { // literal with indexing, then indexed
+		for i := 0; i < 70; i++ {
+			k, v := fmt.Sprintf("x-k-%02d", i), fmt.Sprintf("v%02d", i)
+			hf.Set(k, v)
+			b = hp.AppendHeader(b, hf, true)
+			fields = append(fields, k, v)
+		}
+	}
+	decodeBoth(t, b, fields)
 }
