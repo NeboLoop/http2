@@ -1473,7 +1473,15 @@ func (sc *serverConn) writeResponse(strm *Stream) {
 	pushed := sc.pushResponse(strm, fr)
 	sc.hpackMu.Unlock()
 
-	if !pushed || !hasBody {
+	if !pushed {
+		// The connection's writer has closed: nothing more is sent. A body
+		// stream is closed now, as BodyWriteTo closes a written one, so what
+		// it gives back on Close is not held until the pooled ctx is reset
+		// for another request, or for good when the pool drops it.
+		_ = ctx.Response.CloseBodyStream()
+		return
+	}
+	if !hasBody {
 		return
 	}
 
