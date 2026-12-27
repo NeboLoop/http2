@@ -3,6 +3,7 @@ package http2
 import (
 	"bufio"
 	"errors"
+	"math"
 	"net"
 	"time"
 
@@ -20,7 +21,10 @@ type ServerConfig struct {
 	// MaxConcurrentStreams caps the request streams one client may have
 	// open at once on a connection. It is advertised as
 	// SETTINGS_MAX_CONCURRENT_STREAMS and a stream opened past it is
-	// refused (REFUSED_STREAM). Defaults to 1024.
+	// refused (REFUSED_STREAM). A stream the client opened before it
+	// acknowledged the server's SETTINGS is held to the server's own
+	// limit instead, when ConfigForConn gave the connection a lower one:
+	// the client could not know it yet. Defaults to 1024.
 	MaxConcurrentStreams int
 
 	// MaxWindowSize is the receive window the server gives each stream
@@ -128,6 +132,17 @@ func (s *Server) ServeConn(c net.Conn) error {
 	sc.st.Reset()
 	sc.st.SetMaxWindowSize(uint32(sc.maxWindow))
 	sc.st.SetMaxConcurrentStreams(uint32(cnf.MaxConcurrentStreams))
+
+	// Until the client acknowledges these SETTINGS it may hold to the
+	// server's own stream limit, not one ConfigForConn lowered for this
+	// connection (see serverConn.ackedFrom).
+	base := s.cnf
+	base.defaults()
+	sc.preAckStreams = uint32(base.MaxConcurrentStreams)
+	if uint32(cnf.MaxConcurrentStreams) > sc.preAckStreams {
+		sc.preAckStreams = uint32(cnf.MaxConcurrentStreams)
+	}
+	sc.ackedFrom = math.MaxUint32
 
 	// RFC 9113 §6.5.2: a setting the client never sends keeps its initial
 	// value (initial window 65,535, max frame size 16,384, ...).
