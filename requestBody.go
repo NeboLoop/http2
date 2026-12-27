@@ -176,6 +176,7 @@ func (b *requestBody) finish() {
 			b.err = io.ErrUnexpectedEOF
 		}
 	}
+	b.stopWakeLocked()
 	b.cond.Broadcast()
 }
 
@@ -190,6 +191,7 @@ func (b *requestBody) fail(err error) {
 	}
 	b.err = err
 	drop := b.dropLocked()
+	b.stopWakeLocked()
 	b.cond.Broadcast()
 	b.mu.Unlock()
 
@@ -267,10 +269,9 @@ func (b *requestBody) SetReadDeadline(t time.Time) error {
 	b.timed = true
 	b.deadline = t
 	switch {
-	case t.IsZero():
-		if b.wake != nil {
-			b.wake.Stop()
-		}
+	case t.IsZero() || b.err != nil || b.closed:
+		// No Read can wait for DATA any more: nothing to wake.
+		b.stopWakeLocked()
 	case b.wake == nil:
 		b.wake = time.AfterFunc(time.Until(t), b.wakeReaders)
 	default:
@@ -278,6 +279,17 @@ func (b *requestBody) SetReadDeadline(t time.Time) error {
 	}
 
 	return nil
+}
+
+// stopWakeLocked stops the deadline timer. It runs once the body ends,
+// fails or is closed, since no Read waits for DATA after that: an armed
+// timer holds the body, and through it the whole connection, until the
+// deadline (a connection's loop fails its open bodies but never Closes
+// them).
+func (b *requestBody) stopWakeLocked() {
+	if b.wake != nil {
+		b.wake.Stop()
+	}
 }
 
 // wakeReaders lets a Read waiting for DATA see that its deadline passed.
@@ -307,9 +319,7 @@ func (b *requestBody) Close() error {
 		return nil
 	}
 	b.closed = true
-	if b.wake != nil {
-		b.wake.Stop()
-	}
+	b.stopWakeLocked()
 	drop := b.dropLocked()
 	b.cond.Broadcast()
 	b.mu.Unlock()
