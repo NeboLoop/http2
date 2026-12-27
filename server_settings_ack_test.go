@@ -3,28 +3,42 @@ package http2
 import (
 	"bytes"
 	"errors"
+	"io"
 	"net"
 	"testing"
 	"time"
 
+	"github.com/valyala/fasthttp"
 	xhttp2 "golang.org/x/net/http2"
 	"golang.org/x/net/http2/hpack"
 )
 
-// TestStreamsBeforeTheSettingsAckAreNotRefused: a connection served with a
-// lower stream limit than the server's (ConfigForConn) refuses no stream
-// the client opened before it acknowledged the server's SETTINGS: until
-// then the client cannot know the limit (RFC 9113 §6.5.3; its initial value
-// is unlimited, §6.5.2), and a strict client that sends its requests with
-// its preface is refused for nothing. Once the client has acknowledged,
-// the limit holds. Before, the third stream the client opened with its
-// preface was refused with REFUSED_STREAM.
-func TestStreamsBeforeTheSettingsAckAreNotRefused(t *testing.T) {
+// TestStreamsOpenedBeforeTheClientKnewAreNotRefused: on a connection
+// ConfigForConn limits to 2 streams (the server's own limit is 100), a
+// strict client sends three requests with its preface, then, once it has
+// the server's SETTINGS, its ACK and a fourth request it had committed to
+// before (x/net's client writes such a stream's HEADERS after its ACK).
+// None is refused. Once those have ended, the connection's limit holds: of
+// three new streams at once, the third is refused. Before, the third
+// stream sent with the preface was refused with REFUSED_STREAM.
+func TestStreamsOpenedBeforeTheClientKnewAreNotRefused(t *testing.T) {
 	upload := &ServerConfig{MaxConcurrentStreams: 2, MaxWindowSize: 4 << 20}
-	s := parked(t, ServerConfig{
+	cnf := ServerConfig{
 		MaxConcurrentStreams: 100,
 		ConfigForConn:        func(net.Conn) *ServerConfig { return upload },
-	})
+	}
+	cnf.defaults()
+	s := &Server{
+		s: &fasthttp.Server{
+			// Answers once the whole body is in.
+			Handler: func(ctx *fasthttp.RequestCtx) {
+				_, _ = io.Copy(io.Discard, ctx.RequestBodyStream())
+			},
+			StreamRequestBody: true,
+			ReadTimeout:       time.Minute,
+		},
+		cnf: cnf,
+	}
 	ln := serveNamed(t, s, "up")
 
 	c, err := ln.Dial()
@@ -40,61 +54,76 @@ func TestStreamsBeforeTheSettingsAckAreNotRefused(t *testing.T) {
 	if err := h.fr.WriteSettings(); err != nil {
 		t.Fatal(err)
 	}
-	// A strict client: four requests with its preface, before it has read
-	// a byte of the server's, then the ACK once it has the server's
-	// SETTINGS (which may reach the server before it has opened them all).
-	for id := uint32(1); id <= 7; id += 2 {
+
+	// read reads what the server sends until it has been quiet for a
+	// while. It fails on a reset of any stream but refuse, and reports
+	// whether refuse was refused and how many streams the server ended.
+	read := func(refuse uint32) (refused bool, ended int) {
+		t.Helper()
+		for {
+			_ = c.SetReadDeadline(time.Now().Add(300 * time.Millisecond))
+			f, err := h.fr.ReadFrame()
+			var quiet interface{ Timeout() bool }
+			if errors.As(err, &quiet) && quiet.Timeout() {
+				return refused, ended
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			switch f := f.(type) {
+			case *xhttp2.SettingsFrame:
+				if n, _ := f.Value(xhttp2.SettingMaxConcurrentStreams); !f.IsAck() && n != 2 {
+					t.Fatalf("MAX_CONCURRENT_STREAMS %d, want 2", n)
+				}
+			case *xhttp2.RSTStreamFrame:
+				if f.StreamID != refuse || f.ErrCode != xhttp2.ErrCodeRefusedStream {
+					t.Fatalf("stream %d reset with %s", f.StreamID, f.ErrCode)
+				}
+				refused = true
+			case *xhttp2.HeadersFrame:
+				if f.StreamEnded() {
+					ended++
+				}
+			case *xhttp2.DataFrame:
+				if f.StreamEnded() {
+					ended++
+				}
+			}
+		}
+	}
+	end := func(ids ...uint32) {
+		t.Helper()
+		for _, id := range ids {
+			if err := h.fr.WriteData(id, true, nil); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+
+	// Three with the preface, before a byte of the server's.
+	for id := uint32(1); id <= 5; id += 2 {
 		h.open(t, id)
 	}
-	_ = c.SetReadDeadline(time.Now().Add(5 * time.Second))
-	for {
-		f, err := h.fr.ReadFrame()
-		if err != nil {
-			t.Fatal(err)
-		}
-		if rst, ok := f.(*xhttp2.RSTStreamFrame); ok {
-			t.Fatalf("stream %d reset with %s before the client acknowledged the server's SETTINGS", rst.StreamID, rst.ErrCode)
-		}
-		if st, ok := f.(*xhttp2.SettingsFrame); ok && !st.IsAck() {
-			if n, _ := st.Value(xhttp2.SettingMaxConcurrentStreams); n != 2 {
-				t.Fatalf("MAX_CONCURRENT_STREAMS %d, want 2", n)
-			}
-			break
-		}
-	}
+	read(0)
+	// The ACK, then the one it had committed to before.
 	if err := h.fr.WriteSettingsAck(); err != nil {
 		t.Fatal(err)
 	}
-
-	// None of the four is refused.
-	for {
-		_ = c.SetReadDeadline(time.Now().Add(300 * time.Millisecond))
-		f, err := h.fr.ReadFrame()
-		var to interface{ Timeout() bool }
-		if errors.As(err, &to) && to.Timeout() {
-			break
-		}
-		if err != nil {
-			t.Fatal(err)
-		}
-		if rst, ok := f.(*xhttp2.RSTStreamFrame); ok {
-			t.Fatalf("stream %d, opened before the client's ACK, reset with %s", rst.StreamID, rst.ErrCode)
-		}
+	h.open(t, 7)
+	if refused, _ := read(0); refused {
+		t.Fatal("a stream opened before the client knew the limit was refused")
 	}
 
-	// Acknowledged: the connection's limit of 2 holds for a new stream.
-	h.open(t, 9)
-	_ = c.SetReadDeadline(time.Now().Add(5 * time.Second))
-	for {
-		f, err := h.fr.ReadFrame()
-		if err != nil {
-			t.Fatalf("stream 9 was not refused past the limit once SETTINGS were acknowledged: %v", err)
-		}
-		if rst, ok := f.(*xhttp2.RSTStreamFrame); ok {
-			if rst.StreamID != 9 || rst.ErrCode != xhttp2.ErrCodeRefusedStream {
-				t.Fatalf("stream %d reset with %s, want stream 9 refused", rst.StreamID, rst.ErrCode)
-			}
-			return
-		}
+	end(1, 3, 5, 7)
+	if _, ended := read(0); ended != 4 {
+		t.Fatalf("%d of the 4 streams answered", ended)
+	}
+
+	// The connection's limit holds now.
+	for id := uint32(9); id <= 13; id += 2 {
+		h.open(t, id)
+	}
+	if refused, _ := read(13); !refused {
+		t.Fatal("stream 13 was not refused past the connection's limit of 2")
 	}
 }

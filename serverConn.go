@@ -91,17 +91,25 @@ type serverConn struct {
 	// streamsDone is closed when the handleStreams loop has exited.
 	streamsDone chan struct{}
 
-	// ackedFrom is the first stream ID held to the connection's own
-	// SETTINGS_MAX_CONCURRENT_STREAMS: one past the highest stream ID read
-	// before the client's SETTINGS ACK, math.MaxUint32 until that ACK. A
-	// stream the client opened before it acknowledged was sent without
-	// knowing the limit (RFC 9113 §6.5.3; its initial value is unlimited,
-	// §6.5.2), and is held to preAckStreams, the server's own limit (or the
-	// connection's, if higher), so a client that sends its requests with
-	// its preface is not refused for a limit it has not seen. Written by
-	// readLoop, read by handleStreams.
+	// A client cannot know the connection's SETTINGS_MAX_CONCURRENT_STREAMS
+	// until it has the server's SETTINGS (its initial value is unlimited,
+	// RFC 9113 §6.5.2), and a stream it committed to before then may still
+	// reach the server after its ACK: x/net's client gives a request its
+	// stream ID under one lock and writes its HEADERS under another, which
+	// the ACK can take first. Until the connection's own limit holds
+	// (limitHolds), a stream is held to preAckStreams, the server's own
+	// limit (or the connection's, if higher), so a client that sends its
+	// requests with its preface is not refused for a limit it had not seen.
+	//
+	// ackedFrom is one past the highest stream ID read before the client's
+	// SETTINGS ACK, math.MaxUint32 until that ACK (written by readLoop).
+	// limitHolds is set by handleStreams, which alone reads it, at the
+	// first stream from ackedFrom on that finds the connection under its
+	// own limit: the client knew the limit when it opened it, and a client
+	// that holds to it opens no stream past it from then on.
 	ackedFrom     uint32
 	preAckStreams uint32
+	limitHolds    bool
 
 	// openSlots counts the request streams held against
 	// MaxConcurrentStreams. A stream frees its slot as its response ends
@@ -776,8 +784,12 @@ loop:
 				//   the connection is closing, then refuse the stream
 				openStreams := atomic.LoadInt32(&sc.openSlots)
 				limit := sc.st.maxStreams
-				if fr.Stream() < atomic.LoadUint32(&sc.ackedFrom) {
-					limit = sc.preAckStreams
+				if !sc.limitHolds {
+					if fr.Stream() >= atomic.LoadUint32(&sc.ackedFrom) && openStreams < int32(limit) {
+						sc.limitHolds = true
+					} else {
+						limit = sc.preAckStreams
+					}
 				}
 				if openStreams >= int32(limit) || isClosing {
 					if sc.debug {

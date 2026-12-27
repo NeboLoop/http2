@@ -21,10 +21,12 @@ type ServerConfig struct {
 	// MaxConcurrentStreams caps the request streams one client may have
 	// open at once on a connection. It is advertised as
 	// SETTINGS_MAX_CONCURRENT_STREAMS and a stream opened past it is
-	// refused (REFUSED_STREAM). A stream the client opened before it
-	// acknowledged the server's SETTINGS is held to the server's own
-	// limit instead, when ConfigForConn gave the connection a lower one:
-	// the client could not know it yet. Defaults to 1024.
+	// refused (REFUSED_STREAM). When ConfigForConn gives a connection a
+	// lower limit than the server's own, its streams are held to the
+	// server's own until the client has acknowledged the SETTINGS and
+	// opened a stream under the connection's limit: before, the client may
+	// still be sending streams it committed to before it knew the limit.
+	// Defaults to 1024.
 	MaxConcurrentStreams int
 
 	// MaxWindowSize is the receive window the server gives each stream
@@ -133,9 +135,9 @@ func (s *Server) ServeConn(c net.Conn) error {
 	sc.st.SetMaxWindowSize(uint32(sc.maxWindow))
 	sc.st.SetMaxConcurrentStreams(uint32(cnf.MaxConcurrentStreams))
 
-	// Until the client acknowledges these SETTINGS it may hold to the
-	// server's own stream limit, not one ConfigForConn lowered for this
-	// connection (see serverConn.ackedFrom).
+	// Until the client has these SETTINGS it may hold to the server's own
+	// stream limit, not one ConfigForConn lowered for this connection (see
+	// serverConn.limitHolds).
 	base := s.cnf
 	base.defaults()
 	sc.preAckStreams = uint32(base.MaxConcurrentStreams)
