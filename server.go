@@ -58,17 +58,19 @@ func (sc *ServerConfig) defaults() {
 	}
 }
 
-// configFor is the config c is served with (ServerConfig.ConfigForConn).
+// configFor is the config c is served with (ServerConfig.ConfigForConn),
+// with the defaults for what it leaves unset, however the server was set up
+// (ConfigureServerAndConfig takes no ServerConfig).
 func (s *Server) configFor(c net.Conn) ServerConfig {
+	cnf := s.cnf
 	if s.cnf.ConfigForConn != nil {
 		if picked := s.cnf.ConfigForConn(c); picked != nil {
-			cnf := *picked
-			cnf.defaults()
-			return cnf
+			cnf = *picked
 		}
 	}
+	cnf.defaults()
 
-	return s.cnf
+	return cnf
 }
 
 // Server defines an HTTP/2 entity that can handle HTTP/2 connections.

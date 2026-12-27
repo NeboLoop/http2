@@ -2,6 +2,7 @@ package http2
 
 import (
 	"bytes"
+	"crypto/tls"
 	"net"
 	"testing"
 	"time"
@@ -251,6 +252,52 @@ func TestConfigForConnServesEachConnectionItsOwn(t *testing.T) {
 			if rst.StreamID != 5 || rst.ErrCode != xhttp2.ErrCodeRefusedStream {
 				t.Fatalf("stream %d reset with %s, want stream 5 refused", rst.StreamID, rst.ErrCode)
 			}
+			return
+		}
+	}
+}
+
+// TestConfigureServerAndConfigTakesTheDefaults: a server set up with
+// ConfigureServerAndConfig, which takes no ServerConfig, serves the
+// defaults (1024 streams, a 1 MiB window) and answers a request, as one
+// set up with ConfigureServer and an empty ServerConfig does.
+func TestConfigureServerAndConfigTakesTheDefaults(t *testing.T) {
+	s := ConfigureServerAndConfig(&fasthttp.Server{
+		Handler: func(ctx *fasthttp.RequestCtx) { ctx.SetStatusCode(fasthttp.StatusNoContent) },
+	}, &tls.Config{})
+
+	h := dialHandshake(t, serveNamed(t, s, ""))
+	if h.maxStreams != 1024 || h.initialWindow != 1<<20 || h.connIncrement != 1<<20 {
+		t.Fatalf("MAX_CONCURRENT_STREAMS %d, INITIAL_WINDOW_SIZE %d, connection WINDOW_UPDATE %d; want 1024, 1 MiB, 1 MiB",
+			h.maxStreams, h.initialWindow, h.connIncrement)
+	}
+
+	h.hb.Reset()
+	for _, f := range []hpack.HeaderField{
+		{Name: ":method", Value: "GET"},
+		{Name: ":scheme", Value: "https"},
+		{Name: ":authority", Value: "localhost"},
+		{Name: ":path", Value: "/"},
+	} {
+		_ = h.enc.WriteField(f)
+	}
+	if err := h.fr.WriteHeaders(xhttp2.HeadersFrameParam{
+		StreamID:      1,
+		BlockFragment: h.hb.Bytes(),
+		EndHeaders:    true,
+		EndStream:     true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for {
+		f, err := h.fr.ReadFrame()
+		if err != nil {
+			t.Fatalf("no answer to the request: %v", err)
+		}
+		switch f := f.(type) {
+		case *xhttp2.RSTStreamFrame:
+			t.Fatalf("stream %d reset with %s", f.StreamID, f.ErrCode)
+		case *xhttp2.HeadersFrame:
 			return
 		}
 	}
