@@ -38,6 +38,15 @@ type ServerConfig struct {
 	// 1 MiB; at most 2^31-1 (RFC 9113 §6.9.1).
 	MaxWindowSize int32
 
+	// MaxHeaderListSize caps the header list of one header block, a
+	// request's headers or its trailers, counted as RFC 7541 §4.1 counts a
+	// dynamic-table entry: each field's name and value and 32. It is
+	// advertised as SETTINGS_MAX_HEADER_LIST_SIZE. A request past it is
+	// answered 431 (Request Header Fields Too Large), and a header block
+	// that runs past twice it closes the connection with a GOAWAY
+	// (PROTOCOL_ERROR). Defaults to 64 KiB.
+	MaxHeaderListSize uint32
+
 	// ConfigForConn, when set, picks the config each new connection is
 	// served with, before the server's SETTINGS go out: the one it returns
 	// (its own ConfigForConn is not called), or this one when it returns
@@ -62,7 +71,17 @@ func (sc *ServerConfig) defaults() {
 	if sc.MaxWindowSize <= 0 {
 		sc.MaxWindowSize = 1 << 20
 	}
+
+	if sc.MaxHeaderListSize == 0 {
+		sc.MaxHeaderListSize = defaultMaxHeaderListSize
+	}
 }
+
+// defaultMaxHeaderListSize is ServerConfig.MaxHeaderListSize when unset:
+// 64 KiB, what a fasthttp.Server with a 64 KiB ReadBufferSize takes of a
+// request's headers over HTTP/1.1, so a request's headers are held to
+// about the same over HTTP/2.
+const defaultMaxHeaderListSize = 64 << 10
 
 // configFor is the config c is served with (ServerConfig.ConfigForConn),
 // with the defaults for what it leaves unset, however the server was set up
@@ -134,6 +153,7 @@ func (s *Server) ServeConn(c net.Conn) error {
 	sc.st.Reset()
 	sc.st.SetMaxWindowSize(uint32(sc.maxWindow))
 	sc.st.SetMaxConcurrentStreams(uint32(cnf.MaxConcurrentStreams))
+	sc.st.SetMaxHeaderListSize(cnf.MaxHeaderListSize)
 
 	// Until the client has these SETTINGS it may hold to the server's own
 	// stream limit, not one ConfigForConn lowered for this connection (see

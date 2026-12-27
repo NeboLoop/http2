@@ -50,6 +50,8 @@ type handshake struct {
 	maxStreams    uint32
 	initialWindow uint32
 	connIncrement uint32
+
+	maxHeaderListSize uint32
 }
 
 // dialHandshake opens a connection to ln, sends the preface and an empty
@@ -87,6 +89,7 @@ func dialHandshake(t *testing.T, ln *fasthttputil.InmemoryListener) *handshake {
 			settings = true
 			h.maxStreams, _ = f.Value(xhttp2.SettingMaxConcurrentStreams)
 			h.initialWindow, _ = f.Value(xhttp2.SettingInitialWindowSize)
+			h.maxHeaderListSize, _ = f.Value(xhttp2.SettingMaxHeaderListSize)
 			_ = h.fr.WriteSettingsAck()
 		case *xhttp2.WindowUpdateFrame:
 			if f.StreamID == 0 {

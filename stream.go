@@ -45,6 +45,14 @@ type Stream struct {
 	// keeps track of the number of header blocks received
 	headerBlockNum int
 
+	// headerListSize is what the header block being received has decoded
+	// to, counted as serverConn.handleHeaderFrame counts it.
+	headerListSize int
+	// headersTooLarge is set once a header block of the request went past
+	// the server's SETTINGS_MAX_HEADER_LIST_SIZE: the request is answered
+	// 431 and its body dropped.
+	headersTooLarge bool
+
 	// original type
 	origType        FrameType
 	startedAt       time.Time
@@ -102,6 +110,8 @@ func NewStream(id uint32, win int32) *Stream {
 	strm.scheme = []byte("https")
 	strm.origType = 0
 	strm.headerBlockNum = 0
+	strm.headerListSize = 0
+	strm.headersTooLarge = false
 	strm.processing = false
 	strm.sendQuota = 0
 	strm.cancelled = false
