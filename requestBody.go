@@ -3,7 +3,9 @@ package http2
 import (
 	"errors"
 	"io"
+	"os"
 	"sync"
+	"time"
 
 	"github.com/valyala/fasthttp"
 )
@@ -40,6 +42,10 @@ var bodyChunkPool = sync.Pool{
 // Content-Length met. A reset, a closed connection, a short body or an
 // oversized one ends it with an error, so a cut-short upload is never handed
 // on as complete.
+//
+// The server's ReadTimeout bounds the body from the stream's start, unless
+// the handler sets the body's read deadline itself (SetReadDeadline): from
+// then on the handler times it.
 type requestBody struct {
 	sc *serverConn
 	id uint32
@@ -63,6 +69,13 @@ type requestBody struct {
 	contentLength int64 // declared, or -1
 	received      int64
 	maxSize       int64 // fasthttp.Server.MaxRequestBodySize, or 0
+
+	// deadline is the handler's read deadline (zero: none); timed is set
+	// once the handler has set one. wake rouses a Read waiting for DATA
+	// when the deadline passes.
+	deadline time.Time
+	timed    bool
+	wake     *time.Timer
 }
 
 func newRequestBody(sc *serverConn, id uint32, window, contentLength int64) *requestBody {
@@ -189,6 +202,10 @@ func (b *requestBody) Read(p []byte) (int, error) {
 	b.mu.Lock()
 
 	for b.buffered == 0 && b.err == nil && !b.closed {
+		if !b.deadline.IsZero() && !time.Now().Before(b.deadline) {
+			b.mu.Unlock()
+			return 0, os.ErrDeadlineExceeded
+		}
 		b.cond.Wait()
 	}
 
@@ -235,6 +252,51 @@ func (b *requestBody) Read(p []byte) (int, error) {
 	return n, nil
 }
 
+// SetReadDeadline sets the deadline for the handler's Reads, as a
+// net.Conn's does for a connection: a Read waiting for DATA when it passes
+// fails with os.ErrDeadlineExceeded (what is already buffered is still
+// returned first), and a later deadline lets Reads go on. A zero t means no
+// deadline. Once the handler has set one, the server's ReadTimeout no
+// longer applies to this stream: the handler times its body, the way
+// net/http's ResponseController.SetReadDeadline overrides
+// http.Server.ReadTimeout. Safe to call from any goroutine.
+func (b *requestBody) SetReadDeadline(t time.Time) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	b.timed = true
+	b.deadline = t
+	switch {
+	case t.IsZero():
+		if b.wake != nil {
+			b.wake.Stop()
+		}
+	case b.wake == nil:
+		b.wake = time.AfterFunc(time.Until(t), b.wakeReaders)
+	default:
+		b.wake.Reset(time.Until(t))
+	}
+
+	return nil
+}
+
+// wakeReaders lets a Read waiting for DATA see that its deadline passed.
+func (b *requestBody) wakeReaders() {
+	b.mu.Lock()
+	b.cond.Broadcast()
+	b.mu.Unlock()
+}
+
+// timedByHandler reports whether the handler has set the body's read
+// deadline (SetReadDeadline), which takes the body off the server's
+// ReadTimeout.
+func (b *requestBody) timedByHandler() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	return b.timed
+}
+
 // Close is the reader giving up the body (fasthttp calls it when the
 // request's body stream is closed or reset). What is buffered, and whatever
 // still arrives, goes back to the connection window.
@@ -245,6 +307,9 @@ func (b *requestBody) Close() error {
 		return nil
 	}
 	b.closed = true
+	if b.wake != nil {
+		b.wake.Stop()
+	}
 	drop := b.dropLocked()
 	b.cond.Broadcast()
 	b.mu.Unlock()

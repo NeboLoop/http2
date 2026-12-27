@@ -81,7 +81,11 @@ func ConfigureClient(c *fasthttp.HostClient, opts ClientOpts) error {
 // This package currently supports the following fasthttp.Server settings:
 // - Handler: Obviously, the handler is taken from the Server.
 // - ReadTimeout: Will cancel a stream if the client takes more than ReadTimeout
-//   to send a request. This option NEVER closes the connection.
+//   to send a request. This option NEVER closes the connection. A streamed
+//   body (StreamRequestBody) whose handler sets its read deadline is the
+//   handler's to time instead: ctx.RequestBodyStream() has
+//   SetReadDeadline(time.Time) error, and a Read waiting past it fails with
+//   os.ErrDeadlineExceeded.
 // - IdleTimeout: Will close the connection if the client doesn't send a request
 //   within the IdleTimeout. This option ignores any PING/PONG mechanism.
 //   To disable the option you can set it to zero. No value is taken by default,

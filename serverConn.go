@@ -113,8 +113,9 @@ type serverConn struct {
 	maxRequestTime time.Duration
 	// headerReceived is fasthttp.Server.HeaderReceived. Only its
 	// ReadTimeout is honoured here: it replaces maxRequestTime for that one
-	// stream, measured from the stream's start. MaxRequestBodySize and
-	// WriteTimeout are not applied per stream.
+	// stream, measured from the stream's start (a streamed body whose
+	// handler sets its read deadline is the handler's to time instead).
+	// MaxRequestBodySize and WriteTimeout are not applied per stream.
 	headerReceived func(*fasthttp.RequestHeader) fasthttp.RequestConfig
 	pingInterval   time.Duration
 	// maxIdleTime is the max time a client can be connected without sending any REQUEST.
@@ -452,10 +453,15 @@ func (sc *serverConn) handleStreams() {
 		}
 	}()
 
-	// receiving reports whether strm is still receiving its request: the
-	// headers, or a streamed body its handler is already reading.
+	// receiving reports whether strm is still receiving its request under
+	// the server's read timeout: the headers, or a streamed body its handler
+	// is already reading, unless the handler times that body itself
+	// (requestBody.SetReadDeadline).
 	receiving := func(strm *Stream) bool {
-		return !strm.processing || (strm.body != nil && strm.State() == StreamStateOpen)
+		if !strm.processing {
+			return true
+		}
+		return strm.body != nil && strm.State() == StreamStateOpen && !strm.body.timedByHandler()
 	}
 
 	// requestDeadline is when strm's request must have fully arrived: its
