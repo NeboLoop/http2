@@ -101,12 +101,20 @@ type serverConn struct {
 	// limit (or the connection's, if higher), so a client that sends its
 	// requests with its preface is not refused for a limit it had not seen.
 	//
-	// ackedFrom is one past the highest stream ID read before the client's
-	// SETTINGS ACK, math.MaxUint32 until that ACK (written by readLoop).
-	// limitHolds is set by handleStreams, which alone reads it, at the
-	// first stream from ackedFrom on that finds the connection under its
-	// own limit: the client knew the limit when it opened it, and a client
-	// that holds to it opens no stream past it from then on.
+	// ackedFrom is one past the highest stream a HEADERS frame opened
+	// before the client's SETTINGS ACK, math.MaxUint32 until that ACK
+	// (written by readLoop). limitHolds is set by handleStreams, which alone
+	// reads it, at the first stream from ackedFrom on that finds the
+	// connection under its own limit, and from then on every stream is held
+	// to that limit. Such a stream came after the ACK, but its client may
+	// have committed to it before: this assumes at most one stream reaches
+	// the server that way, as with x/net's client, whose one straggler is
+	// admitted at any count under preAckStreams. A client that writes
+	// several committed streams after its ACK, with fewer than the limit
+	// open, has those past the limit refused: on a limit of 2, HEADERS 1,
+	// ACK, HEADERS 3, 5 and 7 has 3 set limitHolds and 5 and 7 refused. A
+	// client that never comes under the limit after its ACK is held to
+	// preAckStreams for the life of the connection.
 	ackedFrom     uint32
 	preAckStreams uint32
 	limitHolds    bool
@@ -374,7 +382,8 @@ func (sc *serverConn) readLoop() (err error) {
 
 	var fr *FrameHeader
 
-	// lastStream is the highest stream ID read so far (ackedFrom).
+	// lastStream is the highest stream a HEADERS frame has named so far
+	// (ackedFrom).
 	var lastStream uint32
 
 	// inHeaderBlock is set between a HEADERS frame without END_HEADERS and
@@ -412,7 +421,9 @@ func (sc *serverConn) readLoop() (err error) {
 				break
 			}
 
-			if fr.Stream() > lastStream {
+			// Only HEADERS opens a stream: a PRIORITY frame may name any
+			// idle stream, up to 2^31-1, and opens none.
+			if fr.Type() == FrameHeaders && fr.Stream() > lastStream {
 				lastStream = fr.Stream()
 			}
 
@@ -570,8 +581,7 @@ func (sc *serverConn) handleStreams() {
 			strm.body = nil
 		}
 
-		ctxPool.Put(strm.ctx)
-		streamPool.Put(strm)
+		releaseStream(strm)
 
 		if sc.debug {
 			sc.logger.Printf("Stream destroyed %d. Open streams: %d\n", strmID, atomic.LoadInt32(&sc.openSlots))
@@ -639,8 +649,7 @@ func (sc *serverConn) handleStreams() {
 		}
 
 		refused = nil
-		ctxPool.Put(strm.ctx)
-		streamPool.Put(strm)
+		releaseStream(strm)
 	}
 
 loop:
@@ -762,6 +771,22 @@ loop:
 
 				if fr.Type() == FrameResetStream {
 					sc.writeGoAway(ProtocolError, "RST_STREAM on idle stream", false)
+					continue
+				}
+
+				// RFC 9113 §6.3: a PRIORITY frame may name an idle stream,
+				// and it changes no stream's state. The server does not act
+				// on priority signals (deprecated, §5.3.2), so a PRIORITY on
+				// an idle stream opens nothing and holds nothing. One used
+				// to make a stream and a request ctx that nothing closed,
+				// timed or counted against the stream limit, for as long as
+				// the connection lived, and a request later opened on that
+				// stream found it in place of its own. A stream that depends
+				// on itself is still a PROTOCOL_ERROR (RFC 7540 §5.3.1).
+				if fr.Type() == FramePriority {
+					if pr, ok := fr.Body().(*Priority); ok && pr.Stream() == fr.Stream() {
+						sc.writeGoAway(ProtocolError, "stream that depends on itself", false)
+					}
 					continue
 				}
 
@@ -1077,6 +1102,24 @@ var ctxPool = sync.Pool{
 	New: func() interface{} {
 		return &fasthttp.RequestCtx{}
 	},
+}
+
+// releaseStream puts strm and its request ctx back in their pools. The ctx
+// is reset first, as fasthttp resets its own after a request: a response
+// body stream still open (its handler, or the write of its response,
+// panicked) is closed now, so what its Close gives back is not held until
+// the pool hands the ctx to another stream, or for good when the pool drops
+// it. The pooled ctx keeps nothing of its request: its headers and bodies,
+// a request body stream and the connection state it points to, its user
+// values.
+func releaseStream(strm *Stream) {
+	ctx := strm.ctx
+	ctx.ResetUserValues()
+	ctx.Request.Reset()
+	ctx.Response.Reset()
+
+	ctxPool.Put(ctx)
+	streamPool.Put(strm)
 }
 
 func (sc *serverConn) createStream(c net.Conn, frameType FrameType, strm *Stream) {
