@@ -216,7 +216,13 @@ func (f *FrameHeader) readFrom(br *bufio.Reader) (int64, error) {
 
 		n, err = io.ReadFull(br, f.payload[:n])
 		if err != nil {
+			// The frame goes back to its pool once: f.fr is cleared so the
+			// caller (ReadFrameFrom, ReadFrameFromWithSize) sees no body and
+			// does not release it again. Released twice, the pool hands the
+			// same frame to two connections, and one's payload is read into
+			// the other's request body.
 			ReleaseFrame(f.fr)
+			f.fr = nil
 			return 0, err
 		}
 
