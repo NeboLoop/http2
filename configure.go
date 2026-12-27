@@ -94,8 +94,9 @@ func ConfigureClient(c *fasthttp.HostClient, opts ClientOpts) error {
 // - StreamRequestBody: The handler runs as soon as a request's headers
 //   arrive and reads the body from ctx.RequestBodyStream() as DATA frames
 //   come in. Flow control is granted only as the handler reads, so a
-//   connection never holds more than its receive window (1 MiB) of unread
-//   body, whatever the upload size. Without it the whole body is buffered
+//   connection never holds more than its receive window
+//   (ServerConfig.MaxWindowSize, 1 MiB by default) of unread body, whatever
+//   the upload size. Without it the whole body is buffered
 //   before the handler runs.
 // - MaxRequestBodySize: A buffered body over it is answered 413; a streamed
 //   one fails the handler's read with fasthttp.ErrBodyTooLarge.

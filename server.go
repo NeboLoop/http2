@@ -23,6 +23,23 @@ type ServerConfig struct {
 	// refused (REFUSED_STREAM). Defaults to 1024.
 	MaxConcurrentStreams int
 
+	// MaxWindowSize is the receive window the server gives each stream
+	// (advertised as SETTINGS_INITIAL_WINDOW_SIZE) and what the
+	// handshake's WINDOW_UPDATE adds to the connection's 65,535. With
+	// StreamRequestBody it is also about the most request body one
+	// connection holds unread (65,535 + MaxWindowSize), however many
+	// streams carry it and whatever the size of its uploads. Defaults to
+	// 1 MiB; at most 2^31-1 (RFC 9113 §6.9.1).
+	MaxWindowSize int32
+
+	// ConfigForConn, when set, picks the config each new connection is
+	// served with, before the server's SETTINGS go out: the one it returns
+	// (its own ConfigForConn is not called), or this one when it returns
+	// nil. A TLS connection's ConnectionState().ServerName lets one server
+	// give each name its own stream limit and window, as crypto/tls's
+	// GetConfigForClient does for certificates.
+	ConfigForConn func(c net.Conn) *ServerConfig
+
 	// Debug is a flag that will allow the library to print debugging information.
 	Debug bool
 }
@@ -35,6 +52,23 @@ func (sc *ServerConfig) defaults() {
 	if sc.MaxConcurrentStreams <= 0 {
 		sc.MaxConcurrentStreams = 1024
 	}
+
+	if sc.MaxWindowSize <= 0 {
+		sc.MaxWindowSize = 1 << 20
+	}
+}
+
+// configFor is the config c is served with (ServerConfig.ConfigForConn).
+func (s *Server) configFor(c net.Conn) ServerConfig {
+	if s.cnf.ConfigForConn != nil {
+		if picked := s.cnf.ConfigForConn(c); picked != nil {
+			cnf := *picked
+			cnf.defaults()
+			return cnf
+		}
+	}
+
+	return s.cnf
 }
 
 // Server defines an HTTP/2 entity that can handle HTTP/2 connections.
@@ -54,6 +88,8 @@ func (s *Server) ServeConn(c net.Conn) error {
 		return errors.New("wrong preface")
 	}
 
+	cnf := s.configFor(c)
+
 	sc := &serverConn{
 		c:              c,
 		h:              s.s.Handler,
@@ -67,9 +103,9 @@ func (s *Server) ServeConn(c net.Conn) error {
 		maxIdleTime:    s.s.IdleTimeout,
 		maxBodySize:    s.s.MaxRequestBodySize,
 		streamBodies:   s.s.StreamRequestBody,
-		pingInterval:   s.cnf.PingInterval,
+		pingInterval:   cnf.PingInterval,
 		logger:         s.s.Logger,
-		debug:          s.cnf.Debug,
+		debug:          cnf.Debug,
 	}
 
 	if sc.logger == nil {
@@ -82,14 +118,14 @@ func (s *Server) ServeConn(c net.Conn) error {
 	// The receive window, per stream and per connection. With streamed
 	// request bodies it is also the most body a connection holds unread,
 	// whatever the size of its uploads.
-	sc.maxWindow = 1 << 20
+	sc.maxWindow = cnf.MaxWindowSize
 	// The connection window starts at the protocol default and the
 	// handshake's WINDOW_UPDATE adds maxWindow to it.
 	sc.connRecvWindow = int64(defaultWindowSize) + int64(sc.maxWindow)
 
 	sc.st.Reset()
 	sc.st.SetMaxWindowSize(uint32(sc.maxWindow))
-	sc.st.SetMaxConcurrentStreams(uint32(s.cnf.MaxConcurrentStreams))
+	sc.st.SetMaxConcurrentStreams(uint32(cnf.MaxConcurrentStreams))
 
 	// RFC 9113 §6.5.2: a setting the client never sends keeps its initial
 	// value (initial window 65,535, max frame size 16,384, ...).
