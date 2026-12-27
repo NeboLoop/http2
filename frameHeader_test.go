@@ -87,3 +87,30 @@ func TestFrameRead(t *testing.T) {
 }
 
 // TODO: continue
+
+// A DATA frame cut mid-payload (a client that loses its connection in the
+// middle of an upload) returns its frame to the pool once. Before, readFrom
+// released it and left it on the header, and ReadFrameFromWithSize released
+// it again: the pool then gave the same frame to two connections, and one
+// connection's bytes were read into another's request body.
+func TestFrameCutMidPayloadIsReleasedOnce(t *testing.T) {
+	var raw [DefaultFrameSize]byte
+	raw[2] = 100 // length 100
+	raw[3] = byte(FrameData)
+	raw[8] = 1                                 // stream 1
+	cut := append(raw[:], make([]byte, 40)...) // 40 of the 100 payload bytes
+
+	fh := AcquireFrameHeader()
+	if _, err := fh.readFrom(bufio.NewReader(bytes.NewReader(cut))); err == nil {
+		t.Fatal("a cut payload read without an error")
+	}
+	if fh.Body() != nil {
+		t.Fatal("the frame was released and left on the header: the caller releases it a second time")
+	}
+	frameHeaderPool.Put(fh)
+
+	fr, err := ReadFrameFromWithSize(bufio.NewReader(bytes.NewReader(cut)), 0)
+	if err == nil || fr != nil {
+		t.Fatalf("ReadFrameFromWithSize on a cut payload = %v, %v", fr, err)
+	}
+}
