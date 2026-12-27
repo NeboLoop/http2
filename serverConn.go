@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"net"
 	"os"
 	"runtime/debug"
@@ -89,6 +90,26 @@ type serverConn struct {
 
 	// streamsDone is closed when the handleStreams loop has exited.
 	streamsDone chan struct{}
+
+	// A client cannot know the connection's SETTINGS_MAX_CONCURRENT_STREAMS
+	// until it has the server's SETTINGS (its initial value is unlimited,
+	// RFC 9113 §6.5.2), and a stream it committed to before then may still
+	// reach the server after its ACK: x/net's client gives a request its
+	// stream ID under one lock and writes its HEADERS under another, which
+	// the ACK can take first. Until the connection's own limit holds
+	// (limitHolds), a stream is held to preAckStreams, the server's own
+	// limit (or the connection's, if higher), so a client that sends its
+	// requests with its preface is not refused for a limit it had not seen.
+	//
+	// ackedFrom is one past the highest stream ID read before the client's
+	// SETTINGS ACK, math.MaxUint32 until that ACK (written by readLoop).
+	// limitHolds is set by handleStreams, which alone reads it, at the
+	// first stream from ackedFrom on that finds the connection under its
+	// own limit: the client knew the limit when it opened it, and a client
+	// that holds to it opens no stream past it from then on.
+	ackedFrom     uint32
+	preAckStreams uint32
+	limitHolds    bool
 
 	// openSlots counts the request streams held against
 	// MaxConcurrentStreams. A stream frees its slot as its response ends
@@ -353,6 +374,9 @@ func (sc *serverConn) readLoop() (err error) {
 
 	var fr *FrameHeader
 
+	// lastStream is the highest stream ID read so far (ackedFrom).
+	var lastStream uint32
+
 	// inHeaderBlock is set between a HEADERS frame without END_HEADERS and
 	// the CONTINUATION that ends its header block.
 	inHeaderBlock := false
@@ -388,6 +412,10 @@ func (sc *serverConn) readLoop() (err error) {
 				break
 			}
 
+			if fr.Stream() > lastStream {
+				lastStream = fr.Stream()
+			}
+
 			sc.reader <- fr
 
 			continue
@@ -397,8 +425,12 @@ func (sc *serverConn) readLoop() (err error) {
 		switch fr.Type() {
 		case FrameSettings:
 			st := fr.Body().(*Settings)
-			if !st.IsAck() { // if it has ack, just ignore
+			if !st.IsAck() {
 				sc.handleSettings(st)
+			} else {
+				// The server sends its SETTINGS once: the first ACK is the
+				// one that makes its stream limit known to the client.
+				atomic.CompareAndSwapUint32(&sc.ackedFrom, math.MaxUint32, lastStream+1)
 			}
 		case FrameWindowUpdate:
 			win := int64(fr.Body().(*WindowUpdate).Increment())
@@ -751,13 +783,21 @@ loop:
 				// if the client has more open streams than the maximum allowed OR
 				//   the connection is closing, then refuse the stream
 				openStreams := atomic.LoadInt32(&sc.openSlots)
-				if openStreams >= int32(sc.st.maxStreams) || isClosing {
+				limit := sc.st.maxStreams
+				if !sc.limitHolds {
+					if fr.Stream() >= atomic.LoadUint32(&sc.ackedFrom) && openStreams < int32(limit) {
+						sc.limitHolds = true
+					} else {
+						limit = sc.preAckStreams
+					}
+				}
+				if openStreams >= int32(limit) || isClosing {
 					if sc.debug {
 						if isClosing {
 							sc.logger.Printf("Closing the connection. Rejecting stream %d\n", fr.Stream())
 						} else {
 							sc.logger.Printf("Max open streams reached: %d >= %d\n",
-								openStreams, sc.st.maxStreams)
+								openStreams, limit)
 						}
 					}
 
