@@ -141,6 +141,15 @@ type serverConn struct {
 	maxRequestTimer *time.Timer
 	maxIdleTimer    *time.Timer
 
+	// timersMu orders close() against every re-arm of the AfterFunc timers
+	// (maxIdleTimer, pingTimer): once timersStopped is set none is armed
+	// again. An armed AfterFunc holds the connection; one re-armed after
+	// close() kept a closed connection (its buffers, its streams) alive,
+	// and closeIdleConn re-arms itself while activeStreams > 0, which a
+	// connection whose loop ended with streams open never brings to 0.
+	timersMu      sync.Mutex
+	timersStopped bool
+
 	closer chan struct{}
 
 	debug  bool
@@ -152,7 +161,10 @@ func (sc *serverConn) closeIdleConn() {
 	// streaming) are still doing useful work without ever starting a new
 	// request. Never close a connection with active streams.
 	if atomic.LoadInt32(&sc.activeStreams) > 0 {
-		sc.maxIdleTimer.Reset(sc.maxIdleTime)
+		sc.rearm(sc.maxIdleTimer, sc.maxIdleTime)
+		return
+	}
+	if sc.timersAreStopped() {
 		return
 	}
 
@@ -284,6 +296,8 @@ func (sc *serverConn) closeWriter() {
 }
 
 func (sc *serverConn) close() {
+	sc.timersMu.Lock()
+	sc.timersStopped = true
 	if sc.pingTimer != nil {
 		sc.pingTimer.Stop()
 	}
@@ -291,6 +305,7 @@ func (sc *serverConn) close() {
 	if sc.maxIdleTimer != nil {
 		sc.maxIdleTimer.Stop()
 	}
+	sc.timersMu.Unlock()
 
 	sc.maxRequestTimer.Stop()
 }
@@ -816,7 +831,7 @@ loop:
 				}
 
 				if sc.maxIdleTimer != nil {
-					sc.maxIdleTimer.Reset(sc.maxIdleTime)
+					sc.rearm(sc.maxIdleTimer, sc.maxIdleTime)
 				}
 			}
 
@@ -1678,7 +1693,22 @@ func (sc *serverConn) writeData(strm *Stream, body []byte) {
 func (sc *serverConn) sendPingAndSchedule() {
 	sc.writePing()
 
-	sc.pingTimer.Reset(sc.pingInterval)
+	sc.rearm(sc.pingTimer, sc.pingInterval)
+}
+
+// rearm resets t to fire after d, unless close() has stopped the timers.
+func (sc *serverConn) rearm(t *time.Timer, d time.Duration) {
+	sc.timersMu.Lock()
+	defer sc.timersMu.Unlock()
+	if !sc.timersStopped {
+		t.Reset(d)
+	}
+}
+
+func (sc *serverConn) timersAreStopped() bool {
+	sc.timersMu.Lock()
+	defer sc.timersMu.Unlock()
+	return sc.timersStopped
 }
 
 func (sc *serverConn) writeLoop() {
