@@ -1405,12 +1405,12 @@ func (sc *serverConn) handleHeaderFrame(strm *Stream, fr *FrameHeader) error {
 	var err error
 
 	strm.previousHeaderBytes = strm.previousHeaderBytes[:0]
-	fieldsProcessed := 0
 
 	for len(b) > 0 {
 		pb := b
 
-		b, err = sc.dec.nextField(hf, strm.headerBlockNum, fieldsProcessed, b)
+		// No field of the block decoded yet: each one adds at least 32.
+		b, err = sc.dec.nextField(hf, strm.headerListSize == 0, b)
 		if err != nil {
 			if errors.Is(err, ErrUnexpectedSize) && len(pb) > 0 {
 				err = nil
@@ -1467,11 +1467,7 @@ func (sc *serverConn) handleHeaderFrame(strm *Stream, fr *FrameHeader) error {
 		default:
 			return NewGoAwayError(ProtocolError, fmt.Sprintf("unknown header field %s", k))
 		}
-
-		fieldsProcessed++
 	}
-
-	strm.headerBlockNum++
 
 	return err
 }

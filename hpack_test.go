@@ -3,6 +3,7 @@ package http2
 import (
 	"bytes"
 	"fmt"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -82,13 +83,13 @@ func TestHPACKReadInt(t *testing.T) {
 	var n uint64
 	b := []byte{15, 31, 154, 10, 122}
 
-	b, n = readInt(5, b)
+	b, n, err = readInt(5, b)
 	checkInt(t, err, n, 15, 4, b)
 
-	b, n = readInt(5, b)
+	b, n, err = readInt(5, b)
 	checkInt(t, err, n, 1337, 1, b)
 
-	b, n = readInt(7, b)
+	b, n, err = readInt(7, b)
 	checkInt(t, err, n, 122, 0, b)
 }
 
@@ -782,11 +783,70 @@ func TestHPACKIntRoundTrip(t *testing.T) {
 			}
 
 			// a trailing byte proves the decoder stops where the encoder did.
-			rest, got := readInt(int(bits), append(b, 0xAA))
-			if got != n || len(rest) != 1 || rest[0] != 0xAA {
-				t.Fatalf("prefix %d, value %d: read %d, %d bytes left. Encoded %v", bits, n, got, len(rest), b)
+			rest, got, err := readInt(int(bits), append(b, 0xAA))
+			if err != nil || got != n || len(rest) != 1 || rest[0] != 0xAA {
+				t.Fatalf("prefix %d, value %d: read %d, %d bytes left (%v). Encoded %v", bits, n, got, len(rest), err, b)
+			}
+
+			// cut short, it asks for the rest (a header block may be cut
+			// into frames at any byte), and never reads past b.
+			for i := 1; i < len(b); i++ {
+				if _, _, err := readInt(int(bits), b[:i]); err != ErrUnexpectedSize {
+					t.Fatalf("prefix %d, value %d, cut after %d of %d bytes: %v, want ErrUnexpectedSize", bits, n, i, len(b), err)
+				}
 			}
 		}
+	}
+}
+
+// RFC 7541 §5.1: an integer past the decoder's limits is a decoding error.
+// An index of 2^63 or more used to panic the decoder: as an int it is
+// negative, and it landed past the dynamic table.
+func TestHPACKIntegerPastItsLimit(t *testing.T) {
+	for _, b := range [][]byte{
+		// index 2^63 + 126, in the most bytes the decoder takes
+		{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f},
+		// index 2^63 + 127: an index past 63 bits
+		{0xff, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x01},
+		// a string length that goes on past 63 bits
+		{0x40, 0x7f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01},
+	} {
+		hp := AcquireHPACK()
+		hf := AcquireHeaderField()
+		if _, err := hp.Next(hf, b); err == nil || err == ErrUnexpectedSize {
+			t.Fatalf("% x: %v, want a decoding error", b, err)
+		}
+		ReleaseHeaderField(hf)
+		ReleaseHPACK(hp)
+	}
+}
+
+// RFC 7541 §6.2: a literal's value follows its name directly. The decoder
+// used to skip the byte after the name when it equaled the representation
+// byte, and so misread a value whose length byte is that byte: 64 bytes
+// that are not Huffman-coded under a new name with incremental indexing
+// (0x40), an empty value under a new name without indexing (0x00), and 16
+// bytes under a new name never indexed (0x10). A field after each shows the
+// block is still in step.
+func TestHPACKValueLengthIsTheRepresentationByte(t *testing.T) {
+	for _, c := range []struct {
+		repr  byte
+		value string
+	}{
+		{0x40, strings.Repeat("Z", 64)},
+		{0x00, ""},
+		{0x10, strings.Repeat("Z", 16)},
+	} {
+		b := appendString([]byte{c.repr}, []byte("x-new"), false)
+		b = appendString(b, []byte(c.value), false)
+		if b[len(b)-len(c.value)-1] != c.repr {
+			t.Fatalf("% x: the value's length byte is not % x", b, c.repr)
+		}
+		b = append(b, literal(false, "x-after", "ok")...)
+
+		t.Run(fmt.Sprintf("0x%02x", c.repr), func(t *testing.T) {
+			decodeBoth(t, b, []string{"x-new", c.value, "x-after", "ok"})
+		})
 	}
 }
 

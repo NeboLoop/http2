@@ -42,9 +42,6 @@ type Stream struct {
 	scheme              []byte
 	previousHeaderBytes []byte
 
-	// keeps track of the number of header blocks received
-	headerBlockNum int
-
 	// headerListSize is what the header block being received has decoded
 	// to, counted as serverConn.handleHeaderFrame counts it.
 	headerListSize int
@@ -109,7 +106,6 @@ func NewStream(id uint32, win int32) *Stream {
 	strm.ctx = nil
 	strm.scheme = []byte("https")
 	strm.origType = 0
-	strm.headerBlockNum = 0
 	strm.headerListSize = 0
 	strm.headersTooLarge = false
 	strm.processing = false
