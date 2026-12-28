@@ -259,22 +259,35 @@ func testHeaderListPastTheCapIs431(t *testing.T, body bool) {
 	}
 }
 
-// A request body past fasthttp.Server.MaxRequestBodySize is answered 413,
-// and the upload is stopped with a reset of NO_ERROR after the complete
-// response (RFC 9113 §8.1).
+// A request body past fasthttp.Server.MaxRequestBodySize is answered 413.
+// While the client is still sending its body, the upload is stopped with a
+// reset of NO_ERROR after the complete response (RFC 9113 §8.1). When the
+// DATA frame past the limit ends the request, the stream gets no reset: the
+// client has sent all of it, and the response closes the stream (RFC 9113
+// §5.1). It used to get one.
 func TestBufferedBodyPastMaxRequestBodySizeIs413(t *testing.T) {
+	t.Run("body to follow", func(t *testing.T) { testBodyPastMaxRequestBodySizeIs413(t, false) })
+	t.Run("request ended", func(t *testing.T) { testBodyPastMaxRequestBodySizeIs413(t, true) })
+}
+
+func testBodyPastMaxRequestBodySizeIs413(t *testing.T, ended bool) {
 	var served int32
 	h := dialHandshake(t, headerListServer(t, ServerConfig{}, &served))
 
 	h.open(t, 1)
-	if err := h.fr.WriteData(1, false, make([]byte, 2<<10)); err != nil {
+	if err := h.fr.WriteData(1, ended, make([]byte, 2<<10)); err != nil {
 		t.Fatal(err)
 	}
 
 	if status, _ := h.response(t, 1); status != "413" {
 		t.Fatalf("answered %s, want 413", status)
 	}
-	h.expectReset(t, 1, xhttp2.ErrCodeNo)
+	if !ended {
+		h.expectReset(t, 1, xhttp2.ErrCodeNo)
+	}
+
+	// The connection goes on. request fails on a reset of any stream.
+	h.request(t, 3)
 }
 
 // CVE-2023-45288's class: a header block that goes on in CONTINUATION

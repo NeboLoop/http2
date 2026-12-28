@@ -943,6 +943,10 @@ loop:
 						go sc.runRejection(strm, fasthttp.StatusRequestEntityTooLarge, "request body too large")
 					}
 
+					// A frame that ends the request half-closes the
+					// stream, so the done path sends it no reset.
+					handleState(fr, strm)
+
 					continue
 				}
 
