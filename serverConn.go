@@ -1388,7 +1388,15 @@ func (sc *serverConn) handleHeaderFrame(strm *Stream, fr *FrameHeader) error {
 	}
 	limit := int(sc.st.MaxHeaderListSize())
 
-	b := append(strm.previousHeaderBytes, fr.Body().(FrameWithHeaders).Headers()...)
+	// An empty fragment adds nothing: the field still to come from the last
+	// one is not decoded again, as x/net's decoder returns at once on an
+	// empty fragment.
+	frag := fr.Body().(FrameWithHeaders).Headers()
+	if len(frag) == 0 {
+		return nil
+	}
+
+	b := append(strm.previousHeaderBytes, frag...)
 	if strm.headerListSize+len(b) > 2*limit {
 		return errHeaderBlockTooLarge
 	}
