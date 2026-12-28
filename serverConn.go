@@ -1386,7 +1386,8 @@ func (sc *serverConn) handleHeaderFrame(strm *Stream, fr *FrameHeader) error {
 	if fr.Type() == FrameHeaders {
 		strm.headerListSize = 0
 	}
-	limit := int(sc.st.MaxHeaderListSize())
+	// int64: twice a cap of 2^30 or more is past a 32-bit int.
+	limit := int64(sc.st.MaxHeaderListSize())
 
 	// An empty fragment adds nothing: the field still to come from the last
 	// one is not decoded again, as x/net's decoder returns at once on an
@@ -1397,7 +1398,7 @@ func (sc *serverConn) handleHeaderFrame(strm *Stream, fr *FrameHeader) error {
 	}
 
 	b := append(strm.previousHeaderBytes, frag...)
-	if strm.headerListSize+len(b) > 2*limit {
+	if strm.headerListSize+int64(len(b)) > 2*limit {
 		return errHeaderBlockTooLarge
 	}
 
@@ -1432,7 +1433,7 @@ func (sc *serverConn) handleHeaderFrame(strm *Stream, fr *FrameHeader) error {
 
 		k, v := hf.KeyBytes(), hf.ValueBytes()
 
-		strm.headerListSize += len(k) + len(v) + 32
+		strm.headerListSize += int64(len(k) + len(v) + 32)
 		if strm.headerListSize > 2*limit {
 			err = errHeaderBlockTooLarge
 			break

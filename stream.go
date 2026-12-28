@@ -44,7 +44,7 @@ type Stream struct {
 
 	// headerListSize is what the header block being received has decoded
 	// to, counted as serverConn.handleHeaderFrame counts it.
-	headerListSize int
+	headerListSize int64
 	// headersTooLarge is set once a header block of the request went past
 	// the server's SETTINGS_MAX_HEADER_LIST_SIZE: the request is answered
 	// 431 and its body dropped.
