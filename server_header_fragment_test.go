@@ -186,3 +186,60 @@ func TestHeaderBlockCutAtEveryByte(t *testing.T) {
 		t.Fatalf("one byte a frame:\n%s%s\nwant\n%s%s", first, second, wholeFirst, wholeSecond)
 	}
 }
+
+// Stream.previousHeaderBytes holds a field that a frame boundary cut until
+// the rest of it arrives, so one long field grows it to that field's
+// length. Once the block has ended, the stream keeps at most
+// keptFragmentCap of it, not the long field's buffer for the life of its
+// request.
+func TestLongFieldBufferIsNotKept(t *testing.T) {
+	sc := &serverConn{}
+	sc.dec.Reset()
+	sc.st.Reset()
+	sc.st.SetMaxHeaderListSize(headerListCap)
+
+	strm := NewStream(1, 0)
+	sc.createStream(nil, FrameHeaders, strm)
+	defer releaseStream(strm)
+
+	const long = 16 << 10
+	fields, _ := getFields("/")
+	block := append(bytes.Join(fields, nil), literal(false, "x-long", strings.Repeat("v", long))...)
+
+	// The HEADERS frame ends one byte short of the long field's end.
+	h := AcquireFrame(FrameHeaders).(*Headers)
+	h.SetHeaders(block[:len(block)-1])
+	fr := AcquireFrameHeader()
+	defer ReleaseFrameHeader(fr)
+	fr.SetStream(1)
+	fr.SetBody(h)
+	fr.SetFlags(FlagEndStream)
+	if err := sc.handleFrame(strm, fr); err != nil {
+		t.Fatal(err)
+	}
+	if n := len(strm.previousHeaderBytes); n <= keptFragmentCap {
+		t.Fatalf("the cut field holds %d bytes, want more than %d", n, keptFragmentCap)
+	}
+
+	// As handleStreams leaves a stream after its HEADERS frame.
+	strm.SetState(StreamStateOpen)
+
+	c := AcquireFrame(FrameContinuation).(*Continuation)
+	c.SetHeader(block[len(block)-1:])
+	cfr := AcquireFrameHeader()
+	defer ReleaseFrameHeader(cfr)
+	cfr.SetStream(1)
+	cfr.SetBody(c)
+	cfr.SetFlags(FlagEndHeaders)
+	if err := sc.handleFrame(strm, cfr); err != nil {
+		t.Fatal(err)
+	}
+
+	if !strm.headersFinished || len(strm.ctx.Request.Header.Peek("x-long")) != long {
+		t.Fatalf("the block did not end with the long field whole (%d bytes)",
+			len(strm.ctx.Request.Header.Peek("x-long")))
+	}
+	if n := cap(strm.previousHeaderBytes); n > keptFragmentCap {
+		t.Fatalf("the stream keeps a %d-byte buffer after its block ended, want at most %d", n, keptFragmentCap)
+	}
+}

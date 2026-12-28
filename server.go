@@ -41,8 +41,9 @@ type ServerConfig struct {
 	// MaxHeaderListSize caps the header list of one header block, a
 	// request's headers or its trailers, counted as RFC 7541 §4.1 counts a
 	// dynamic-table entry: each field's name and value and 32. A cookie
-	// field is also charged 64 for each of its ';'-separated pairs, which
-	// fasthttp stores one by one. It is advertised as
+	// field is also charged 64 for each of its ';'-separated pairs, and a
+	// trailer field 64 for each of its ','-separated names, which fasthttp
+	// stores one by one. It is advertised as
 	// SETTINGS_MAX_HEADER_LIST_SIZE. A request past it is answered 431
 	// (Request Header Fields Too Large), and a header block that runs past
 	// twice it, counted as RFC 7541 counts it, closes the connection with a
@@ -54,10 +55,14 @@ type ServerConfig struct {
 	// counts it: while they hold this much or more, a new stream is
 	// refused (REFUSED_STREAM, which clients retry). A request counts
 	// until its response has ended, and its trailers count with its
-	// headers. A stream taken under it may still bring a whole header
-	// list, so the headers of a connection's open requests come to at most
-	// this plus MaxHeaderListSize (with buffered request bodies, plus the
-	// trailers those requests send). Defaults to 1 MiB.
+	// headers: trailers that would take the open requests past this are
+	// not stored, and their request is answered 431. A stream taken under
+	// it may still bring a whole header list, so the headers of a
+	// connection's open requests count at most this plus
+	// MaxHeaderListSize. That is a count, not the heap: fasthttp keeps
+	// each field it stores in a structure of its own, so a header list of
+	// many small fields takes up to about 2.2 times what it counts.
+	// Defaults to 1 MiB.
 	MaxConnHeaderBytes int
 
 	// ConfigForConn, when set, picks the config each new connection is

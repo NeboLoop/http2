@@ -497,44 +497,13 @@ func TestHeaderBlockIsOneRunOfFrames(t *testing.T) {
 // ';'-separated pair, 56 bytes and an allocation each, whatever the pair's
 // length. Counted at its bytes alone, a header list of 2-byte pairs
 // ("a;a;...") stored about 30 times the cap. Each pair is now charged
-// cookiePairSize: a request whose list, so charged, is the cap is served,
+// splitItemSize: a request whose list, so charged, is the cap is served,
 // and one pair more is answered 431. A cookie entry of the dynamic table is
 // charged each time an indexed field names it: 15 copies of a 4,058-byte
 // cookie of 2-byte pairs are 61,440 bytes as RFC 7541 counts them, and
 // about 2 MB as fasthttp stores them. That request used to be served.
 func TestCookiePairsAreCharged(t *testing.T) {
-	t.Run("pairs of a cookie field", func(t *testing.T) {
-		var served int32
-		h := dialHandshake(t, headerListServer(t, ServerConfig{}, false, &served))
-
-		const pairs = 900
-		cookieSize := func(pairs int) int {
-			return len("cookie") + 2*pairs - 1 + 32 + pairs*cookiePairSize
-		}
-		fields, size := getFields("/")
-		fill := headerListCap - size - cookieSize(pairs) - (len("x-last") + 1000 + 32)
-
-		// pairs "a" pairs, and an x-fill field that brings the list to the
-		// cap when there are 900 of them.
-		request := func(pairs int) [][]byte {
-			fs := append([][]byte(nil), fields...)
-			fs = append(fs, literal(false, "cookie", strings.TrimSuffix(strings.Repeat("a;", pairs), ";")))
-			fs = append(fs, literal(false, "x-fill", strings.Repeat("f", fill-len("x-fill")-32)))
-			return append(fs, literal(true, "x-last", strings.Repeat("l", 1000)))
-		}
-
-		h.writeBlock(t, 1, true, request(pairs))
-		if status, body := h.response(t, 1); status != "200" || body != "1000" {
-			t.Fatalf("a header list of the cap, %d cookie pairs charged, answered %s %q, want 200 \"1000\"",
-				pairs, status, body)
-		}
-
-		h.writeBlock(t, 3, true, request(pairs+1))
-		if status, _ := h.response(t, 3); status != "431" {
-			t.Fatalf("one cookie pair past the cap (%d bytes as RFC 7541 counts the list) answered %s, want 431",
-				headerListCap-pairs*cookiePairSize+2, status)
-		}
-	})
+	t.Run("pairs of a cookie field", func(t *testing.T) { testSplitItemsAreCharged(t, "cookie", ";") })
 
 	t.Run("indexed copies of a cookie", func(t *testing.T) {
 		var served int32
@@ -559,6 +528,53 @@ func TestCookiePairsAreCharged(t *testing.T) {
 			t.Errorf("the handler saw %d requests, want none", n)
 		}
 	})
+}
+
+// fasthttp takes a trailer field apart as it is added too, into one item
+// per ','-separated name: an argsKV and an allocation (v1.50), or a slice
+// and an allocation (v1.69). Counted at its bytes alone, a header list of
+// 2-byte names ("a,a,...") stored 17 to 37 times the cap, and 16 requests
+// held on one connection about 18 to 39 MiB under the 1 MiB
+// MaxConnHeaderBytes. Each name is now charged splitItemSize, as a cookie
+// pair is: a request whose list, so charged, is the cap is served, and one
+// name more is answered 431.
+func TestTrailerNamesAreCharged(t *testing.T) {
+	testSplitItemsAreCharged(t, "trailer", ",")
+}
+
+// testSplitItemsAreCharged sends a request with a name field of 1-byte
+// items, separated by sep, and an x-fill field that brings its list, each
+// item charged splitItemSize, to the cap: it is served. With one item more
+// it is answered 431.
+func testSplitItemsAreCharged(t *testing.T, name, sep string) {
+	var served int32
+	h := dialHandshake(t, headerListServer(t, ServerConfig{}, false, &served))
+
+	const items = 900
+	fieldSize := func(items int) int {
+		return len(name) + 2*items - 1 + 32 + items*splitItemSize
+	}
+	fields, size := getFields("/")
+	fill := headerListCap - size - fieldSize(items) - (len("x-last") + 1000 + 32)
+
+	request := func(items int) [][]byte {
+		fs := append([][]byte(nil), fields...)
+		fs = append(fs, literal(false, name, strings.TrimSuffix(strings.Repeat("a"+sep, items), sep)))
+		fs = append(fs, literal(false, "x-fill", strings.Repeat("f", fill-len("x-fill")-32)))
+		return append(fs, literal(true, "x-last", strings.Repeat("l", 1000)))
+	}
+
+	h.writeBlock(t, 1, true, request(items))
+	if status, body := h.response(t, 1); status != "200" || body != "1000" {
+		t.Fatalf("a header list of the cap, %d %s items charged, answered %s %q, want 200 \"1000\"",
+			items, name, status, body)
+	}
+
+	h.writeBlock(t, 3, true, request(items+1))
+	if status, _ := h.response(t, 3); status != "431" {
+		t.Fatalf("one %s item past the cap (%d bytes as RFC 7541 counts the list) answered %s, want 431",
+			name, headerListCap-items*splitItemSize+2, status)
+	}
 }
 
 // RFC 9113 §8.1: a request's trailers are a header block of their own, and
@@ -698,5 +714,101 @@ func TestOpenRequestsHeaderBytesAreBounded(t *testing.T) {
 	h.writeBlock(t, 3+2*held, true, fields)
 	if status, body := h.response(t, 3+2*held); status != "200" || body != "0" {
 		t.Fatalf("a request after the held ones ended answered %s %q, want 200 \"0\"", status, body)
+	}
+}
+
+// With buffered bodies, a request's handler starts once its trailers are
+// in, so they are stored, and they count against MaxConnHeaderBytes with
+// its headers. An indexed field is one byte on the wire for an entry of up
+// to the dynamic table's size: trailers of x-last and 15 copies of a
+// 4,037-byte entry are 16 bytes past x-last, and 60,594 bytes as counted.
+// Trailers that would take the open requests past the budget are not
+// stored, and their request is answered 431, so the open requests stay
+// under it and a new stream is served. They used to be stored all the
+// same: the trailers of 200 such requests, 20,400 bytes on the wire, held
+// 12.4 MiB on one connection, and a new stream was refused.
+func TestBufferedTrailersAreBounded(t *testing.T) {
+	ln, release := holdServer(t, ServerConfig{})
+	h := dialHandshake(t, ln)
+
+	// Stream 1 makes x-big, 4,037 bytes as an entry, the newest entry of
+	// the dynamic table: index 62, 0xbe. It has no x-last, so it is not
+	// held.
+	fields, size := getFields("/")
+	h.writeBlock(t, 1, true, append(fields, literal(true, "x-big", strings.Repeat("b", 4000))))
+	if status, _ := h.response(t, 1); status != "200" {
+		t.Fatalf("stream 1 answered %s, want 200", status)
+	}
+
+	// n requests' headers, then their trailers. The trailers of the first
+	// fit requests come to less than the budget with the headers of all n:
+	// they are stored, and x-last holds those requests. The rest would take
+	// the open requests past it. Then a request with no x-last.
+	const n = 20
+	trailers := append(literal(false, "x-last", "l"), bytes.Repeat([]byte{0xbe}, 15)...)
+	cost := len("x-last") + 1 + 32 + 15*(len("x-big")+4000+32)
+	fit := (defaultMaxConnHeaderBytes - n*size) / cost
+	id := func(i int) uint32 { return uint32(3 + 2*i) }
+
+	for i := 0; i < n; i++ {
+		h.writeBlock(t, id(i), false, fields)
+	}
+	for i := 0; i < n; i++ {
+		if err := h.fr.WriteHeaders(xhttp2.HeadersFrameParam{
+			StreamID: id(i), BlockFragment: trailers, EndStream: true, EndHeaders: true,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	h.writeBlock(t, id(n), true, fields)
+
+	h.fr.ReadMetaHeaders = hpack.NewDecoder(4096, nil)
+	status := map[uint32]string{}
+	ended := map[uint32]bool{}
+	read := func(want int) {
+		t.Helper()
+
+		for len(ended) < want {
+			f, err := h.fr.ReadFrame()
+			if err != nil {
+				t.Fatalf("%d of %d responses ended (%v): %v", len(ended), want, status, err)
+			}
+			switch f := f.(type) {
+			case *xhttp2.GoAwayFrame:
+				t.Fatalf("GOAWAY %s: %q", f.ErrCode, f.DebugData())
+			case *xhttp2.RSTStreamFrame:
+				if f.StreamID == id(n) {
+					t.Fatalf("the request after the trailers was reset with %s: the open requests hold the budget (answered: %v)",
+						f.ErrCode, status)
+				}
+				t.Fatalf("stream %d reset with %s", f.StreamID, f.ErrCode)
+			case *xhttp2.MetaHeadersFrame:
+				status[f.StreamID] = f.PseudoValue("status")
+				ended[f.StreamID] = f.StreamEnded()
+			case *xhttp2.DataFrame:
+				if f.StreamEnded() {
+					ended[f.StreamID] = true
+				}
+			}
+		}
+	}
+
+	read(n - fit + 1)
+	for i := fit; i < n; i++ {
+		if status[id(i)] != "431" {
+			t.Fatalf("the trailers of request %d of %d, past the budget, answered %q, want 431 (answered: %v)",
+				i+1, n, status[id(i)], status)
+		}
+	}
+	if status[id(n)] != "200" {
+		t.Fatalf("the request after the trailers answered %q, want 200 (answered: %v)", status[id(n)], status)
+	}
+
+	release()
+	read(n + 1)
+	for i := 0; i < fit; i++ {
+		if status[id(i)] != "200" {
+			t.Fatalf("request %d of %d, its trailers within the budget, answered %q, want 200", i+1, n, status[id(i)])
+		}
 	}
 }

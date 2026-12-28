@@ -37,18 +37,39 @@ var errRequestBodyTooLarge = errors.New("request body too large")
 // handleHeaderFrame). PROTOCOL_ERROR, as x/net's server closes it.
 var errHeaderBlockTooLarge = NewGoAwayError(ProtocolError, "header block too large")
 
-// cookiePairSize is what a header list is charged for each ';'-separated
-// pair of a cookie field, beyond the field's bytes, for what fasthttp
-// stores of it. fasthttp's RequestHeader takes a cookie field apart as it
-// is added (setSpecialHeader and parseRequestCookies, v1.50 to v1.69):
-// each pair becomes an argsKV, two slices and a bool, 56 bytes on a 64-bit
-// platform, and its value gets an allocation of its own, 8 bytes at the
-// least. Uncharged, a header list of 2-byte pairs ("a;a;...") stored about
-// 30 times what it was counted at.
-const cookiePairSize = 64
+// splitItemSize is what a header list is charged, beyond a field's bytes,
+// for each item fasthttp stores of a field it takes apart as the field is
+// added (splitItems; RequestHeader.setSpecialHeader, v1.50 to v1.69). Each
+// ';'-separated pair of a cookie field becomes an argsKV, two slices and a
+// bool, 56 bytes on a 64-bit platform, and its value gets an allocation of
+// its own, 8 bytes at the least (parseRequestCookies). Each ','-separated
+// name of a trailer field becomes an argsKV and an allocation for the name
+// (v1.50), or a slice, 24 bytes, and an allocation (v1.69)
+// (AddTrailerBytes). Uncharged, a header list of 2-byte items ("a;a;..."
+// or "a,a,...") stored 17 to 37 times what it was counted at.
+const splitItemSize = 64
 
-// cookieName is the header field fasthttp takes apart, whatever its case.
-var cookieName = []byte("cookie")
+// cookieName and trailerName are the header fields fasthttp takes apart,
+// whatever their case.
+var (
+	cookieName  = []byte("cookie")
+	trailerName = []byte("trailer")
+)
+
+// splitItems is how many items fasthttp stores one by one of the field
+// k: v, each charged splitItemSize: the ';'-separated pairs of a cookie
+// field, the ','-separated names of a trailer field. 0 for any other
+// field, which fasthttp stores whole.
+func splitItems(k, v []byte) int64 {
+	switch {
+	case bytes.EqualFold(k, cookieName):
+		return int64(bytes.Count(v, []byte{';'}) + 1)
+	case bytes.EqualFold(k, trailerName):
+		return int64(bytes.Count(v, []byte{','}) + 1)
+	}
+
+	return 0
+}
 
 // keptFragmentCap is the most capacity a stream keeps, once its header
 // block has ended, of Stream.previousHeaderBytes, which holds a field that
@@ -968,6 +989,13 @@ loop:
 				}
 			}
 
+			// Trailers of a request whose handler has not started (a
+			// buffered body) are stored only within what the open
+			// requests leave of MaxConnHeaderBytes (handleHeaderFrame).
+			if fr.Type() == FrameHeaders && strm.headersFinished && !strm.processing {
+				strm.trailerRoom = sc.maxConnHeaders - heldHeaderBytes()
+			}
+
 			readTimeout := strm.readTimeout
 			err := sc.handleFrame(strm, fr)
 			if strm.readTimeout != readTimeout {
@@ -1438,12 +1466,16 @@ func (sc *serverConn) handleHeaderFrame(strm *Stream, fr *FrameHeader) error {
 	// decoded all the same, so the dynamic table stays in step with the
 	// client, but not stored, and the request is answered 431 once its
 	// headers end (handleStreams). The cap is on what storing the block
-	// costs (headerListCost): a cookie field is also charged
-	// cookiePairSize for each of its pairs. A block that runs past twice
-	// the cap, counted as RFC 7541 counts it, closes the connection,
-	// however many CONTINUATION frames carry it: that bounds what one block
-	// makes the server decode, and the bytes of a field still to come in a
-	// later frame, which it holds. Twice is x/net's margin: it closes the
+	// costs (headerListCost): a cookie or trailer field is also charged
+	// splitItemSize for each item fasthttp stores of it. Trailers of a
+	// request whose handler has not started (a buffered body) are also held
+	// to what the connection's open requests leave of MaxConnHeaderBytes
+	// (Stream.trailerRoom): past it they are not stored either, and the
+	// request is answered 431. A block that runs past twice the cap,
+	// counted as RFC 7541 counts it, closes the connection, however many
+	// CONTINUATION frames carry it: that bounds what one block makes the
+	// server decode, and the bytes of a field still to come in a later
+	// frame, which it holds. Twice is x/net's margin: it closes the
 	// connection on a fragment longer than twice what is left of the cap,
 	// and holds at most twice the cap of an unfinished field.
 	if fr.Type() == FrameHeaders {
@@ -1504,11 +1536,10 @@ func (sc *serverConn) handleHeaderFrame(strm *Stream, fr *FrameHeader) error {
 			break
 		}
 
-		if bytes.EqualFold(k, cookieName) {
-			size += cookiePairSize * int64(bytes.Count(v, []byte{';'})+1)
-		}
+		size += splitItemSize * splitItems(k, v)
 		strm.headerListCost += size
-		if strm.headerListCost > limit {
+		if strm.headerListCost > limit ||
+			strm.headersFinished && !strm.processing && strm.headerListCost > strm.trailerRoom {
 			strm.headersTooLarge = true
 			continue
 		}
