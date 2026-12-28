@@ -273,6 +273,10 @@ loop:
 	// Key can be indexed or not. Then appended to the table
 	// https://tools.ietf.org/html/rfc7541#section-6.1
 	case c&literalByte == literalByte: // 0100 0000
+		if err = literalIsWhole(6, b); err != nil {
+			return b, err
+		}
+
 		// Reading key
 		if c != 64 { // Read key as index
 			b, n, err = readInt(6, b)
@@ -323,6 +327,10 @@ loop:
 	// This header field must not be appended to the dynamic table.
 	// https://tools.ietf.org/html/rfc7541#section-6.2.2
 	case c&noIndexByte == 0: // 0000 0000
+		if err = literalIsWhole(4, b); err != nil {
+			return b, err
+		}
+
 		// Reading key
 		if c&15 != 0 { // Reading key as index
 			b, n, err = readInt(4, b)
@@ -421,6 +429,50 @@ func readInt(n int, b []byte) ([]byte, uint64, error) {
 	}
 
 	return b, 0, ErrUnexpectedSize
+}
+
+// literalIsWhole returns ErrUnexpectedSize when b, which starts with a
+// literal header field whose name index has an n-bit prefix, ends before
+// the field does: in the index, in the name that follows an index of 0, or
+// in the value. It decodes neither string. So a field that frame
+// boundaries cut is decoded once, when all of it is in, however many
+// frames bring it, as x/net's decoder reads both lengths before it
+// decodes either string. Without it, a name was Huffman-decoded again
+// with every frame that brought only part of its value.
+func literalIsWhole(n int, b []byte) error {
+	b, index, err := readInt(n, b)
+	if err != nil {
+		return err
+	}
+
+	if index == 0 {
+		if b, err = skipString(b); err != nil {
+			return err
+		}
+	}
+
+	_, err = skipString(b)
+
+	return err
+}
+
+// skipString returns b past the string literal it starts with, which it
+// does not decode, or ErrUnexpectedSize when b ends before the string does.
+func skipString(b []byte) ([]byte, error) {
+	if len(b) == 0 {
+		return b, ErrUnexpectedSize
+	}
+
+	b, n, err := readInt(7, b)
+	if err != nil {
+		return b, err
+	}
+
+	if uint64(len(b)) < n {
+		return b, ErrUnexpectedSize
+	}
+
+	return b[n:], nil
 }
 
 // appendInt appends int type to header field excluding the last byte

@@ -40,12 +40,25 @@ type ServerConfig struct {
 
 	// MaxHeaderListSize caps the header list of one header block, a
 	// request's headers or its trailers, counted as RFC 7541 §4.1 counts a
-	// dynamic-table entry: each field's name and value and 32. It is
-	// advertised as SETTINGS_MAX_HEADER_LIST_SIZE. A request past it is
-	// answered 431 (Request Header Fields Too Large), and a header block
-	// that runs past twice it closes the connection with a GOAWAY
-	// (PROTOCOL_ERROR). Defaults to 64 KiB.
+	// dynamic-table entry: each field's name and value and 32. A cookie
+	// field is also charged 64 for each of its ';'-separated pairs, which
+	// fasthttp stores one by one. It is advertised as
+	// SETTINGS_MAX_HEADER_LIST_SIZE. A request past it is answered 431
+	// (Request Header Fields Too Large), and a header block that runs past
+	// twice it, counted as RFC 7541 counts it, closes the connection with a
+	// GOAWAY (PROTOCOL_ERROR). Defaults to 64 KiB.
 	MaxHeaderListSize uint32
+
+	// MaxConnHeaderBytes caps what the requests open on one connection
+	// hold of their header blocks, each counted as MaxHeaderListSize
+	// counts it: while they hold this much or more, a new stream is
+	// refused (REFUSED_STREAM, which clients retry). A request counts
+	// until its response has ended, and its trailers count with its
+	// headers. A stream taken under it may still bring a whole header
+	// list, so the headers of a connection's open requests come to at most
+	// this plus MaxHeaderListSize (with buffered request bodies, plus the
+	// trailers those requests send). Defaults to 1 MiB.
+	MaxConnHeaderBytes int
 
 	// ConfigForConn, when set, picks the config each new connection is
 	// served with, before the server's SETTINGS go out: the one it returns
@@ -75,6 +88,10 @@ func (sc *ServerConfig) defaults() {
 	if sc.MaxHeaderListSize == 0 {
 		sc.MaxHeaderListSize = defaultMaxHeaderListSize
 	}
+
+	if sc.MaxConnHeaderBytes <= 0 {
+		sc.MaxConnHeaderBytes = defaultMaxConnHeaderBytes
+	}
 }
 
 // defaultMaxHeaderListSize is ServerConfig.MaxHeaderListSize when unset:
@@ -82,6 +99,12 @@ func (sc *ServerConfig) defaults() {
 // request's headers over HTTP/1.1, so a request's headers are held to
 // about the same over HTTP/2.
 const defaultMaxHeaderListSize = 64 << 10
+
+// defaultMaxConnHeaderBytes is ServerConfig.MaxConnHeaderBytes when unset:
+// 1 MiB, 16 requests at the default MaxHeaderListSize, and about the most
+// streamed request body a connection holds unread at the default
+// MaxWindowSize.
+const defaultMaxConnHeaderBytes = 1 << 20
 
 // configFor is the config c is served with (ServerConfig.ConfigForConn),
 // with the defaults for what it leaves unset, however the server was set up
@@ -129,6 +152,7 @@ func (s *Server) ServeConn(c net.Conn) error {
 		headerReceived: s.s.HeaderReceived,
 		maxIdleTime:    s.s.IdleTimeout,
 		maxBodySize:    s.s.MaxRequestBodySize,
+		maxConnHeaders: int64(cnf.MaxConnHeaderBytes),
 		streamBodies:   s.s.StreamRequestBody,
 		pingInterval:   cnf.PingInterval,
 		logger:         s.s.Logger,

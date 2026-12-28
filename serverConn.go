@@ -37,6 +37,25 @@ var errRequestBodyTooLarge = errors.New("request body too large")
 // handleHeaderFrame). PROTOCOL_ERROR, as x/net's server closes it.
 var errHeaderBlockTooLarge = NewGoAwayError(ProtocolError, "header block too large")
 
+// cookiePairSize is what a header list is charged for each ';'-separated
+// pair of a cookie field, beyond the field's bytes, for what fasthttp
+// stores of it. fasthttp's RequestHeader takes a cookie field apart as it
+// is added (setSpecialHeader and parseRequestCookies, v1.50 to v1.69):
+// each pair becomes an argsKV, two slices and a bool, 56 bytes on a 64-bit
+// platform, and its value gets an allocation of its own, 8 bytes at the
+// least. Uncharged, a header list of 2-byte pairs ("a;a;...") stored about
+// 30 times what it was counted at.
+const cookiePairSize = 64
+
+// cookieName is the header field fasthttp takes apart, whatever its case.
+var cookieName = []byte("cookie")
+
+// keptFragmentCap is the most capacity a stream keeps, once its header
+// block has ended, of Stream.previousHeaderBytes, which holds a field that
+// a frame boundary cut until the rest arrives. One long field grows it to
+// up to twice the header list cap and a frame.
+const keptFragmentCap = 4 << 10
+
 type serverConn struct {
 	c net.Conn
 	h fasthttp.RequestHandler
@@ -161,6 +180,11 @@ type serverConn struct {
 	// maxBodySize limits the accumulated request body per stream
 	// (fasthttp.Server.MaxRequestBodySize). 0 disables the limit.
 	maxBodySize int
+
+	// maxConnHeaders is ServerConfig.MaxConnHeaderBytes: a new stream is
+	// refused while the open requests hold this much of their header
+	// blocks.
+	maxConnHeaders int64
 
 	// streamBodies runs the handler as soon as a request's headers end and
 	// streams its body in as DATA arrives (fasthttp.Server.StreamRequestBody),
@@ -651,6 +675,20 @@ func (sc *serverConn) handleStreams() {
 		return true
 	}
 
+	// heldHeaderBytes is what the open requests hold of their header
+	// blocks (Stream.headerBytes). A request stops counting as its response
+	// ends, when it frees its slot (freeSlot), so a client that opens its
+	// next stream the moment one completes is not refused for the headers
+	// of the one that did.
+	heldHeaderBytes := func() (n int64) {
+		for _, strm := range strms {
+			if atomic.LoadUint32(&strm.slotFreed) == 0 {
+				n += strm.headerBytes
+			}
+		}
+		return n
+	}
+
 	// refused is a refused stream whose header block has not ended yet.
 	var refused *Stream
 
@@ -828,6 +866,7 @@ loop:
 				}
 
 				// if the client has more open streams than the maximum allowed OR
+				//   its open requests hold MaxConnHeaderBytes of headers OR
 				//   the connection is closing, then refuse the stream
 				openStreams := atomic.LoadInt32(&sc.openSlots)
 				limit := sc.st.maxStreams
@@ -838,13 +877,18 @@ loop:
 						limit = sc.preAckStreams
 					}
 				}
-				if openStreams >= int32(limit) || isClosing {
+				held := heldHeaderBytes()
+				if openStreams >= int32(limit) || held >= sc.maxConnHeaders || isClosing {
 					if sc.debug {
-						if isClosing {
+						switch {
+						case isClosing:
 							sc.logger.Printf("Closing the connection. Rejecting stream %d\n", fr.Stream())
-						} else {
+						case openStreams >= int32(limit):
 							sc.logger.Printf("Max open streams reached: %d >= %d\n",
 								openStreams, limit)
+						default:
+							sc.logger.Printf("Header bytes of open requests reached: %d >= %d\n",
+								held, sc.maxConnHeaders)
 						}
 					}
 
@@ -1149,14 +1193,21 @@ var ctxPool = sync.Pool{
 // body stream still open (its handler, or the write of its response,
 // panicked) is closed now, so what its Close gives back is not held until
 // the pool hands the ctx to another stream, or for good when the pool drops
-// it. The pooled ctx keeps nothing of its request: its headers and bodies,
-// a request body stream and the connection state it points to, its user
-// values.
+// it. The pooled ctx keeps none of its request's content: its headers and
+// bodies, a request body stream and the connection state it points to, its
+// user values. It keeps the capacity of its header and body buffers until
+// it serves another request or the pool drops it, as fasthttp's own pooled
+// ctx does without ReduceMemoryUsage (createStream's Init2). A stream does
+// not keep a long field's buffer (keptFragmentCap).
 func releaseStream(strm *Stream) {
 	ctx := strm.ctx
 	ctx.ResetUserValues()
 	ctx.Request.Reset()
 	ctx.Response.Reset()
+
+	if cap(strm.previousHeaderBytes) > keptFragmentCap {
+		strm.previousHeaderBytes = nil
+	}
 
 	ctxPool.Put(ctx)
 	streamPool.Put(strm)
@@ -1196,6 +1247,12 @@ func (sc *serverConn) handleFrame(strm *Stream, fr *FrameHeader) error {
 			strm.headersFinished = len(strm.previousHeaderBytes) == 0
 			if !strm.headersFinished {
 				return NewGoAwayError(ProtocolError, "END_HEADERS received on an incomplete stream")
+			}
+
+			// The block is over: a buffer a long field grew is not held for
+			// the life of the request.
+			if cap(strm.previousHeaderBytes) > keptFragmentCap {
+				strm.previousHeaderBytes = nil
 			}
 
 			// calling req.URI() triggers a URL parsing, so because of that we need to delay the URL parsing.
@@ -1380,15 +1437,18 @@ func (sc *serverConn) handleHeaderFrame(strm *Stream, fr *FrameHeader) error {
 	// of up to the dynamic table's size. The fields past the cap are
 	// decoded all the same, so the dynamic table stays in step with the
 	// client, but not stored, and the request is answered 431 once its
-	// headers end (handleStreams). A block that runs past twice the cap
-	// closes the connection, however many CONTINUATION frames carry it:
-	// that bounds what one block makes the server decode, and the bytes of
-	// a field still to come in a later frame, which it holds. Twice is
-	// x/net's margin: it closes the connection on a fragment longer than
-	// twice what is left of the cap, and holds at most twice the cap of an
-	// unfinished field.
+	// headers end (handleStreams). The cap is on what storing the block
+	// costs (headerListCost): a cookie field is also charged
+	// cookiePairSize for each of its pairs. A block that runs past twice
+	// the cap, counted as RFC 7541 counts it, closes the connection,
+	// however many CONTINUATION frames carry it: that bounds what one block
+	// makes the server decode, and the bytes of a field still to come in a
+	// later frame, which it holds. Twice is x/net's margin: it closes the
+	// connection on a fragment longer than twice what is left of the cap,
+	// and holds at most twice the cap of an unfinished field.
 	if fr.Type() == FrameHeaders {
 		strm.headerListSize = 0
+		strm.headerListCost = 0
 	}
 	// int64: twice a cap of 2^30 or more is past a 32-bit int.
 	limit := int64(sc.st.MaxHeaderListSize())
@@ -1437,14 +1497,23 @@ func (sc *serverConn) handleHeaderFrame(strm *Stream, fr *FrameHeader) error {
 
 		k, v := hf.KeyBytes(), hf.ValueBytes()
 
-		strm.headerListSize += int64(len(k) + len(v) + 32)
+		size := int64(len(k) + len(v) + 32)
+		strm.headerListSize += size
 		if strm.headerListSize > 2*limit {
 			err = errHeaderBlockTooLarge
 			break
 		}
-		if strm.headerListSize > limit {
+
+		if bytes.EqualFold(k, cookieName) {
+			size += cookiePairSize * int64(bytes.Count(v, []byte{';'})+1)
+		}
+		strm.headerListCost += size
+		if strm.headerListCost > limit {
 			strm.headersTooLarge = true
 			continue
+		}
+		if !strm.processing {
+			strm.headerBytes += size
 		}
 
 		if !hf.IsPseudo() &&

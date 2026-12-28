@@ -7,6 +7,7 @@ import (
 	"net"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -21,8 +22,10 @@ import (
 const headerListCap = 64 << 10
 
 // headerListServer serves every request with the length of its x-last
-// header, and counts in served the requests its handler sees.
-func headerListServer(t *testing.T, cnf ServerConfig, served *int32) *fasthttputil.InmemoryListener {
+// header, and counts in served the requests its handler sees. With
+// streamed, the handler starts as soon as the headers end, before the body
+// (fasthttp.Server.StreamRequestBody, as EdgeLB serves).
+func headerListServer(t *testing.T, cnf ServerConfig, streamed bool, served *int32) *fasthttputil.InmemoryListener {
 	t.Helper()
 
 	cnf.defaults()
@@ -34,9 +37,36 @@ func headerListServer(t *testing.T, cnf ServerConfig, served *int32) *fasthttput
 				ctx.SetBodyString(strconv.Itoa(len(ctx.Request.Header.Peek("x-last"))))
 			},
 			MaxRequestBodySize: 1 << 10,
+			StreamRequestBody:  streamed,
 		},
 		cnf: cnf,
 	}, "")
+}
+
+// holdServer serves as headerListServer does, but holds every request that
+// carries an x-last header until release is called (or the test ends).
+func holdServer(t *testing.T, cnf ServerConfig) (ln *fasthttputil.InmemoryListener, release func()) {
+	t.Helper()
+
+	cnf.defaults()
+
+	hold := make(chan struct{})
+	var once sync.Once
+	release = func() { once.Do(func() { close(hold) }) }
+	t.Cleanup(release)
+
+	return serveNamed(t, &Server{
+		s: &fasthttp.Server{
+			Handler: func(ctx *fasthttp.RequestCtx) {
+				last := ctx.Request.Header.Peek("x-last")
+				if len(last) > 0 {
+					<-hold
+				}
+				ctx.SetBodyString(strconv.Itoa(len(last)))
+			},
+		},
+		cnf: cnf,
+	}, ""), release
 }
 
 // literal is name: value as an HPACK literal with a new name, neither
@@ -167,10 +197,15 @@ func (h *handshake) response(t *testing.T, id uint32) (status, body string) {
 }
 
 // expectReset reads until stream id is reset and fails unless the reset
-// is code.
+// is code. It fails too when the response of stream id ends first.
 func (h *handshake) expectReset(t *testing.T, id uint32, code xhttp2.ErrCode) {
 	t.Helper()
 
+	if h.fr.ReadMetaHeaders == nil {
+		h.fr.ReadMetaHeaders = hpack.NewDecoder(4096, nil)
+	}
+
+	status := ""
 	for {
 		f, err := h.fr.ReadFrame()
 		if err != nil {
@@ -186,6 +221,17 @@ func (h *handshake) expectReset(t *testing.T, id uint32, code xhttp2.ErrCode) {
 				}
 				return
 			}
+		case *xhttp2.MetaHeadersFrame:
+			if f.StreamID == id {
+				status = f.PseudoValue("status")
+				if f.StreamEnded() {
+					t.Fatalf("stream %d answered %s, want a reset with %s", id, status, code)
+				}
+			}
+		case *xhttp2.DataFrame:
+			if f.StreamID == id && f.StreamEnded() {
+				t.Fatalf("stream %d answered %s, want a reset with %s", id, status, code)
+			}
 		}
 	}
 }
@@ -194,7 +240,7 @@ func (h *handshake) expectReset(t *testing.T, id uint32, code xhttp2.ErrCode) {
 // takes in one header block, so a client knows not to send more.
 func TestSettingsCarryMaxHeaderListSize(t *testing.T) {
 	var served int32
-	h := dialHandshake(t, headerListServer(t, ServerConfig{}, &served))
+	h := dialHandshake(t, headerListServer(t, ServerConfig{}, false, &served))
 
 	if h.maxHeaderListSize != headerListCap {
 		t.Fatalf("SETTINGS_MAX_HEADER_LIST_SIZE is %d, want %d", h.maxHeaderListSize, headerListCap)
@@ -205,7 +251,7 @@ func TestSettingsCarryMaxHeaderListSize(t *testing.T) {
 // CONTINUATION frames, is served whole: its last field reaches the handler.
 func TestHeaderListAtTheCapIsServed(t *testing.T) {
 	var served int32
-	h := dialHandshake(t, headerListServer(t, ServerConfig{}, &served))
+	h := dialHandshake(t, headerListServer(t, ServerConfig{}, false, &served))
 
 	h.writeBlock(t, 1, true, requestOfSize(t, headerListCap))
 
@@ -221,14 +267,21 @@ func TestHeaderListAtTheCapIsServed(t *testing.T) {
 // served with it. With a body to follow, the 431 is a complete response
 // and the stream is reset with NO_ERROR (RFC 9113 §8.1), and the body the
 // client sends regardless is dropped.
+//
+// The same holds when the handler starts as soon as the headers end
+// (StreamRequestBody, as EdgeLB serves): the 431 takes the handler's place.
 func TestHeaderListPastTheCapIs431(t *testing.T) {
-	t.Run("request ended", func(t *testing.T) { testHeaderListPastTheCapIs431(t, false) })
-	t.Run("body to follow", func(t *testing.T) { testHeaderListPastTheCapIs431(t, true) })
+	t.Run("request ended", func(t *testing.T) { testHeaderListPastTheCapIs431(t, false, false) })
+	t.Run("body to follow", func(t *testing.T) { testHeaderListPastTheCapIs431(t, false, true) })
+	t.Run("streamed", func(t *testing.T) {
+		t.Run("request ended", func(t *testing.T) { testHeaderListPastTheCapIs431(t, true, false) })
+		t.Run("body to follow", func(t *testing.T) { testHeaderListPastTheCapIs431(t, true, true) })
+	})
 }
 
-func testHeaderListPastTheCapIs431(t *testing.T, body bool) {
+func testHeaderListPastTheCapIs431(t *testing.T, streamed, body bool) {
 	var served int32
-	h := dialHandshake(t, headerListServer(t, ServerConfig{}, &served))
+	h := dialHandshake(t, headerListServer(t, ServerConfig{}, streamed, &served))
 
 	h.writeBlock(t, 1, !body, requestOfSize(t, headerListCap+1))
 	if body {
@@ -272,7 +325,7 @@ func TestBufferedBodyPastMaxRequestBodySizeIs413(t *testing.T) {
 
 func testBodyPastMaxRequestBodySizeIs413(t *testing.T, ended bool) {
 	var served int32
-	h := dialHandshake(t, headerListServer(t, ServerConfig{}, &served))
+	h := dialHandshake(t, headerListServer(t, ServerConfig{}, false, &served))
 
 	h.open(t, 1)
 	if err := h.fr.WriteData(1, ended, make([]byte, 2<<10)); err != nil {
@@ -321,7 +374,7 @@ func testContinuationFlood(t *testing.T, headers, continuation []byte) {
 	const flood = 24
 
 	var served int32
-	h := dialHandshake(t, headerListServer(t, ServerConfig{}, &served))
+	h := dialHandshake(t, headerListServer(t, ServerConfig{}, false, &served))
 	before := liveHeap()
 
 	wrote := make(chan struct{})
@@ -415,7 +468,7 @@ func TestHeaderBlockIsOneRunOfFrames(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var served int32
-			h := dialHandshake(t, headerListServer(t, ServerConfig{}, &served))
+			h := dialHandshake(t, headerListServer(t, ServerConfig{}, false, &served))
 
 			if err := tc.write(h.fr); err != nil {
 				t.Fatal(err)
@@ -437,5 +490,213 @@ func TestHeaderBlockIsOneRunOfFrames(t *testing.T) {
 				t.Fatalf("the handler saw %d requests, want none", n)
 			}
 		})
+	}
+}
+
+// fasthttp takes a cookie field apart as it is added, into one argsKV per
+// ';'-separated pair, 56 bytes and an allocation each, whatever the pair's
+// length. Counted at its bytes alone, a header list of 2-byte pairs
+// ("a;a;...") stored about 30 times the cap. Each pair is now charged
+// cookiePairSize: a request whose list, so charged, is the cap is served,
+// and one pair more is answered 431. A cookie entry of the dynamic table is
+// charged each time an indexed field names it: 15 copies of a 4,058-byte
+// cookie of 2-byte pairs are 61,440 bytes as RFC 7541 counts them, and
+// about 2 MB as fasthttp stores them. That request used to be served.
+func TestCookiePairsAreCharged(t *testing.T) {
+	t.Run("pairs of a cookie field", func(t *testing.T) {
+		var served int32
+		h := dialHandshake(t, headerListServer(t, ServerConfig{}, false, &served))
+
+		const pairs = 900
+		cookieSize := func(pairs int) int {
+			return len("cookie") + 2*pairs - 1 + 32 + pairs*cookiePairSize
+		}
+		fields, size := getFields("/")
+		fill := headerListCap - size - cookieSize(pairs) - (len("x-last") + 1000 + 32)
+
+		// pairs "a" pairs, and an x-fill field that brings the list to the
+		// cap when there are 900 of them.
+		request := func(pairs int) [][]byte {
+			fs := append([][]byte(nil), fields...)
+			fs = append(fs, literal(false, "cookie", strings.TrimSuffix(strings.Repeat("a;", pairs), ";")))
+			fs = append(fs, literal(false, "x-fill", strings.Repeat("f", fill-len("x-fill")-32)))
+			return append(fs, literal(true, "x-last", strings.Repeat("l", 1000)))
+		}
+
+		h.writeBlock(t, 1, true, request(pairs))
+		if status, body := h.response(t, 1); status != "200" || body != "1000" {
+			t.Fatalf("a header list of the cap, %d cookie pairs charged, answered %s %q, want 200 \"1000\"",
+				pairs, status, body)
+		}
+
+		h.writeBlock(t, 3, true, request(pairs+1))
+		if status, _ := h.response(t, 3); status != "431" {
+			t.Fatalf("one cookie pair past the cap (%d bytes as RFC 7541 counts the list) answered %s, want 431",
+				headerListCap-pairs*cookiePairSize+2, status)
+		}
+	})
+
+	t.Run("indexed copies of a cookie", func(t *testing.T) {
+		var served int32
+		h := dialHandshake(t, headerListServer(t, ServerConfig{}, false, &served))
+
+		// With its name and 32, the 4,058-byte cookie fills the dynamic
+		// table's 4,096 bytes on its own.
+		cookie := strings.Repeat("a;", 2029)
+		fields, _ := getFields("/")
+		h.writeBlock(t, 1, true, append(fields, literal(true, "cookie", cookie)))
+		if status, _ := h.response(t, 1); status != "431" {
+			t.Errorf("a cookie of 2,029 pairs answered %s, want 431", status)
+		}
+
+		// 0xbe is index 62, the cookie.
+		fields, _ = getFields("/next")
+		h.writeBlock(t, 3, true, append(fields, bytes.Repeat([]byte{0xbe}, 15)))
+		if status, _ := h.response(t, 3); status != "431" {
+			t.Errorf("15 indexed copies of it answered %s, want 431", status)
+		}
+		if n := atomic.LoadInt32(&served); n != 0 {
+			t.Errorf("the handler saw %d requests, want none", n)
+		}
+	})
+}
+
+// RFC 9113 §8.1: a request's trailers are a header block of their own, and
+// each block has the whole cap. A request whose headers are at the cap is
+// served with 8 KiB of trailers. Trailers past the cap are answered 431, as
+// headers past it are, when the handler has not started (a buffered body).
+func TestTrailersHaveTheirOwnCount(t *testing.T) {
+	var served int32
+	h := dialHandshake(t, headerListServer(t, ServerConfig{}, false, &served))
+
+	trailers := func(id uint32, block []byte) {
+		t.Helper()
+
+		if err := h.fr.WriteData(id, false, make([]byte, 512)); err != nil {
+			t.Fatal(err)
+		}
+		if err := h.fr.WriteHeaders(xhttp2.HeadersFrameParam{
+			StreamID: id, BlockFragment: block, EndStream: true, EndHeaders: true,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	h.writeBlock(t, 1, false, requestOfSize(t, headerListCap))
+	trailers(1, literal(false, "x-trailer", strings.Repeat("t", 8<<10)))
+	if status, body := h.response(t, 1); status != "200" || body != "1000" {
+		t.Fatalf("headers at the cap and 8 KiB of trailers answered %s %q, want 200 \"1000\"", status, body)
+	}
+
+	// 0xbe is index 62, x-last of stream 1: 64 copies of it are 66,432
+	// bytes.
+	fields, _ := getFields("/next")
+	h.writeBlock(t, 3, false, fields)
+	trailers(3, bytes.Repeat([]byte{0xbe}, 64))
+	if status, _ := h.response(t, 3); status != "431" {
+		t.Fatalf("trailers past the cap answered %s, want 431", status)
+	}
+	if n := atomic.LoadInt32(&served); n != 1 {
+		t.Fatalf("the handler saw %d requests, want 1", n)
+	}
+}
+
+// RFC 9113 §4.3: the header block of a refused stream is decoded all the
+// same, so the HPACK context stays in step, and it is held to the same
+// bound as any other: past twice the cap, the connection closes with
+// GOAWAY(PROTOCOL_ERROR).
+func TestRefusedStreamHeaderBlockIsBounded(t *testing.T) {
+	ln, _ := holdServer(t, ServerConfig{MaxConcurrentStreams: 1})
+	h := dialHandshake(t, ln)
+
+	// Stream 1, held, takes the one stream the connection may have open.
+	h.writeBlock(t, 1, true, requestOfSize(t, 2<<10))
+
+	// x-big is 4,037 bytes as an entry: 33 indexed copies of it are past
+	// twice the cap.
+	fields, _ := getFields("/")
+	headers := bytes.Join(append(fields, literal(true, "x-big", strings.Repeat("b", 4000))), nil)
+	wrote := make(chan struct{})
+	go func() {
+		defer close(wrote)
+
+		// The block never ends. Once the server has gone away, the
+		// writes fail.
+		err := h.fr.WriteHeaders(xhttp2.HeadersFrameParam{StreamID: 3, BlockFragment: headers, EndStream: true})
+		for i := 0; err == nil && i < 24; i++ {
+			err = h.fr.WriteContinuation(3, false, bytes.Repeat([]byte{0xbe}, 1<<10))
+		}
+	}()
+	defer func() { <-wrote }()
+
+	refused := false
+	for {
+		f, err := h.fr.ReadFrame()
+		if err != nil {
+			t.Fatalf("no GOAWAY (refused: %v): %v", refused, err)
+		}
+		switch f := f.(type) {
+		case *xhttp2.RSTStreamFrame:
+			if f.StreamID != 3 || f.ErrCode != xhttp2.ErrCodeRefusedStream {
+				t.Fatalf("stream %d reset with %s, want stream 3 with REFUSED_STREAM", f.StreamID, f.ErrCode)
+			}
+			refused = true
+		case *xhttp2.GoAwayFrame:
+			if !refused {
+				t.Fatalf("GOAWAY %s: %q before stream 3 was refused", f.ErrCode, f.DebugData())
+			}
+			if f.ErrCode != xhttp2.ErrCodeProtocol || !strings.Contains(string(f.DebugData()), "header block too large") {
+				t.Fatalf("GOAWAY %s: %q, want PROTOCOL_ERROR: header block too large", f.ErrCode, f.DebugData())
+			}
+			return
+		}
+	}
+}
+
+// The requests open on a connection hold at most about
+// ServerConfig.MaxConnHeaderBytes of their header blocks, 1 MiB by default.
+// Once they hold that much, a new stream is refused with REFUSED_STREAM,
+// which clients retry, and once their responses have ended, new streams
+// are served again. Without it, each of the 1,024 streams a connection may
+// have open by default held a header list of up to the cap, 64 MiB in all.
+func TestOpenRequestsHeaderBytesAreBounded(t *testing.T) {
+	ln, release := holdServer(t, ServerConfig{})
+	h := dialHandshake(t, ln)
+
+	// 16 requests at the cap, held: 1 MiB.
+	const held = 16
+	for i := uint32(0); i < held; i++ {
+		h.writeBlock(t, 1+2*i, true, requestOfSize(t, headerListCap))
+	}
+
+	fields, _ := getFields("/")
+	h.writeBlock(t, 1+2*held, true, fields)
+	h.expectReset(t, 1+2*held, xhttp2.ErrCodeRefusedStream)
+
+	release()
+	for ended := 0; ended < held; {
+		f, err := h.fr.ReadFrame()
+		if err != nil {
+			t.Fatal(err)
+		}
+		switch f := f.(type) {
+		case *xhttp2.GoAwayFrame:
+			t.Fatalf("GOAWAY %s: %q", f.ErrCode, f.DebugData())
+		case *xhttp2.RSTStreamFrame:
+			t.Fatalf("stream %d reset with %s", f.StreamID, f.ErrCode)
+		case *xhttp2.MetaHeadersFrame:
+			if f.StreamEnded() {
+				ended++
+			}
+		case *xhttp2.DataFrame:
+			if f.StreamEnded() {
+				ended++
+			}
+		}
+	}
+
+	h.writeBlock(t, 3+2*held, true, fields)
+	if status, body := h.response(t, 3+2*held); status != "200" || body != "0" {
+		t.Fatalf("a request after the held ones ended answered %s %q, want 200 \"0\"", status, body)
 	}
 }

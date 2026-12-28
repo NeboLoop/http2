@@ -966,3 +966,54 @@ func TestHPACKIndexAtPrefixMax(t *testing.T) {
 	}
 	decodeBoth(t, b, fields)
 }
+
+// A literal field that frame boundaries cut is decoded once, when all of it
+// is in, as x/net's decoder decodes it. handleHeaderFrame keeps the bytes
+// of a field that is not whole and gives them to nextField again with each
+// fragment that follows. The decoder used to Huffman-decode the name again
+// every time the name was whole and the value was not, so a large name
+// followed by many one-byte CONTINUATION frames cost a decode of the whole
+// name per frame (CVE-2023-45288's CPU half). Here the value arrives one
+// byte at a time after a 15,000-byte name. A field holds a name only once
+// the name is decoded, so the calls that leave one in it are the decodes.
+func TestHPACKFieldIsDecodedOnceWhole(t *testing.T) {
+	name := strings.Repeat("x-huffman-name-", 1000)
+	value := strings.Repeat("v", 1000)
+
+	for _, repr := range []byte{0x40, 0x00, 0x10} {
+		t.Run(fmt.Sprintf("0x%02x", repr), func(t *testing.T) {
+			b := appendString([]byte{repr}, []byte(name), true)
+			nameEnd := len(b)
+			b = appendString(b, []byte(value), false)
+
+			hp := AcquireHPACK()
+			defer ReleaseHPACK(hp)
+			hf := AcquireHeaderField()
+			defer ReleaseHeaderField(hf)
+
+			decodes := 0
+			for n := nameEnd; n <= len(b); n++ {
+				hf.Reset()
+				rest, err := hp.nextField(hf, true, b[:n])
+				if len(hf.KeyBytes()) > 0 {
+					decodes++
+				}
+
+				if n < len(b) {
+					if err != ErrUnexpectedSize {
+						t.Fatalf("%d of %d bytes: %v, want ErrUnexpectedSize", n, len(b), err)
+					}
+					continue
+				}
+				if err != nil || len(rest) != 0 || hf.Key() != name || hf.Value() != value {
+					t.Fatalf("the whole field: %v, %d bytes left, %d-byte name, value %q",
+						err, len(rest), len(hf.KeyBytes()), hf.Value())
+				}
+			}
+
+			if decodes != 1 {
+				t.Fatalf("the name was decoded %d times over %d calls, want once", decodes, len(b)-nameEnd+1)
+			}
+		})
+	}
+}
