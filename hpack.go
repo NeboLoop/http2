@@ -151,6 +151,12 @@ func (hp *HPACK) peek(n uint64) *HeaderField {
 	if n < maxIndex {
 		index, table = int(n-1), staticTable
 	} else { // search in dynamic table
+		// compared as uint64: an index of 2^63 or more is negative as an
+		// int, and would land past the table.
+		if n-maxIndex >= uint64(len(hp.dynamic)) {
+			return nil
+		}
+
 		nn := len(hp.dynamic) - int(n-maxIndex) - 1
 		// dynamic_len = 11
 		// n = 64
@@ -211,18 +217,35 @@ var bytePool = sync.Pool{
 // This function returns the next byte slice that should be read.
 // `b` must be a valid payload coming from a Header frame.
 func (hp *HPACK) Next(hf *HeaderField, b []byte) ([]byte, error) {
-	return hp.nextField(hf, 0, 0, b)
+	return hp.nextField(hf, true, b)
 }
 
-func (hp *HPACK) nextField(hf *HeaderField, headerBlockNum, fieldsProcessed int, b []byte) ([]byte, error) {
+// nextField decodes the next header field of b into hf, after any dynamic
+// table size updates before it. blockStart tells whether no field of the
+// header block has been decoded yet: an update may only come before the
+// first (RFC 7541 §4.2).
+//
+// A header block may be cut into frames at any byte (RFC 9113 §4.3).
+// ErrUnexpectedSize means b ends before the field does: the caller keeps
+// the bytes from the start of the call and calls again with them and the
+// next fragment. Nothing is applied for a field that is not whole, and an
+// update before it is applied again, to the same size.
+func (hp *HPACK) nextField(hf *HeaderField, blockStart bool, b []byte) ([]byte, error) {
 	var (
 		n   uint64
 		c   byte
 		err error
 	)
 
+	updated := false
+
 loop:
 	if len(b) == 0 {
+		if updated {
+			// The field after the update is still to come.
+			return b, ErrUnexpectedSize
+		}
+
 		return b, nil
 	}
 
@@ -233,7 +256,11 @@ loop:
 	// The value must be indexed in the static or the dynamic table.
 	// https://httpwg.org/specs/rfc7541.html#indexed.header.representation
 	case c&indexByte == indexByte: // 1000 0000
-		b, n = readInt(7, b)
+		b, n, err = readInt(7, b)
+		if err != nil {
+			return b, err
+		}
+
 		hf2 := hp.peek(n)
 		if hf2 == nil {
 			return b, NewError(FlowControlError, fmt.Sprintf("index field not found: %d. table:\n%s", n,
@@ -246,9 +273,16 @@ loop:
 	// Key can be indexed or not. Then appended to the table
 	// https://tools.ietf.org/html/rfc7541#section-6.1
 	case c&literalByte == literalByte: // 0100 0000
+		if err = literalIsWhole(6, b); err != nil {
+			return b, err
+		}
+
 		// Reading key
 		if c != 64 { // Read key as index
-			b, n = readInt(6, b)
+			b, n, err = readInt(6, b)
+			if err != nil {
+				return b, err
+			}
 
 			hf2 := hp.peek(n)
 			if hf2 == nil {
@@ -269,12 +303,8 @@ loop:
 			bytePool.Put(dst)
 		}
 
-		// Reading value
+		// Reading value: it follows the name (RFC 7541 §6.2).
 		if err == nil {
-			if b[0] == c {
-				b = b[1:]
-			}
-
 			dst := bytePool.Get().([]byte)
 
 			b, dst, err = readString(dst[:0], b)
@@ -297,9 +327,17 @@ loop:
 	// This header field must not be appended to the dynamic table.
 	// https://tools.ietf.org/html/rfc7541#section-6.2.2
 	case c&noIndexByte == 0: // 0000 0000
+		if err = literalIsWhole(4, b); err != nil {
+			return b, err
+		}
+
 		// Reading key
 		if c&15 != 0 { // Reading key as index
-			b, n = readInt(4, b)
+			b, n, err = readInt(4, b)
+			if err != nil {
+				return b, err
+			}
+
 			hf2 := hp.peek(n)
 			if hf2 == nil {
 				return b, NewError(FlowControlError, fmt.Sprintf("non indexed field not found: %d. table:\n%s", n,
@@ -319,12 +357,8 @@ loop:
 			bytePool.Put(dst)
 		}
 
-		// Reading value
+		// Reading value: it follows the name (RFC 7541 §6.2).
 		if err == nil {
-			if b[0] == c {
-				b = b[1:]
-			}
-
 			dst := bytePool.Get().([]byte)
 
 			b, dst, err = readString(dst[:0], b)
@@ -339,11 +373,14 @@ loop:
 	// Changes the size of the dynamic table.
 	// https://tools.ietf.org/html/rfc7541#section-6.3
 	case c&32 == 32: // 001- ----
-		b, n = readInt(5, b)
-		// Dynamic table size
-		// update MUST occur at the beginning of the first header block
-		// following the change to the dynamic table size.
-		if headerBlockNum != 0 || fieldsProcessed > 0 {
+		b, n, err = readInt(5, b)
+		if err != nil {
+			return b, err
+		}
+
+		// Dynamic table size update MUST occur at the beginning of a
+		// header block, before its first field.
+		if !blockStart {
 			return nil, ErrDynamicUpdate
 		}
 
@@ -354,36 +391,88 @@ loop:
 		hp.maxTableSize = uint32(n)
 		hp.shrink()
 
+		updated = true
+
 		goto loop
 	}
 
 	return b, err
 }
 
-// readInt reads int type from header field.
+// readInt reads int type from header field. b must not be empty.
+//
+// It returns ErrUnexpectedSize when b ends before the integer does, and
+// errIntegerOverflow for an integer that goes on past 63 bits, as x/net's
+// decoder does (RFC 7541 §5.1: an encoding past the implementation's limits
+// is a decoding error).
 // https://tools.ietf.org/html/rfc7541#section-5.1
-func readInt(n int, b []byte) ([]byte, uint64) {
+func readInt(n int, b []byte) ([]byte, uint64, error) {
 	// 1<<7 - 1 = 0111 1111
 	b0 := byte(1<<n - 1)
 	// if b[0] = 0111 1111 then continue reading the int
 	// if not, then we are done
 	// if b0 is 0011 1111, then b0&b[0] != b0 = false
 	if b0&b[0] != b0 {
-		return b[1:], uint64(b[0] & b0)
+		return b[1:], uint64(b[0] & b0), nil
 	}
 
 	nn := uint64(0)
-	i := 1
-	for i < len(b) {
+	for i := 1; i < len(b); i++ {
 		nn |= uint64(b[i]&127) << ((i - 1) * 7)
 		if b[i]&128 != 128 {
-			break
+			return b[i+1:], nn + uint64(b0), nil
 		}
 
-		i++
+		if i*7 >= 63 {
+			return b, 0, errIntegerOverflow
+		}
 	}
 
-	return b[i+1:], nn + uint64(b0)
+	return b, 0, ErrUnexpectedSize
+}
+
+// literalIsWhole returns ErrUnexpectedSize when b, which starts with a
+// literal header field whose name index has an n-bit prefix, ends before
+// the field does: in the index, in the name that follows an index of 0, or
+// in the value. It decodes neither string. So a field that frame
+// boundaries cut is decoded once, when all of it is in, however many
+// frames bring it, as x/net's decoder reads both lengths before it
+// decodes either string. Without it, a name was Huffman-decoded again
+// with every frame that brought only part of its value.
+func literalIsWhole(n int, b []byte) error {
+	b, index, err := readInt(n, b)
+	if err != nil {
+		return err
+	}
+
+	if index == 0 {
+		if b, err = skipString(b); err != nil {
+			return err
+		}
+	}
+
+	_, err = skipString(b)
+
+	return err
+}
+
+// skipString returns b past the string literal it starts with, which it
+// does not decode, or ErrUnexpectedSize when b ends before the string does.
+func skipString(b []byte) ([]byte, error) {
+	if len(b) == 0 {
+		return b, ErrUnexpectedSize
+	}
+
+	b, n, err := readInt(7, b)
+	if err != nil {
+		return b, err
+	}
+
+	if uint64(len(b)) < n {
+		return b, ErrUnexpectedSize
+	}
+
+	return b[n:], nil
 }
 
 // appendInt appends int type to header field excluding the last byte
@@ -421,17 +510,21 @@ func readString(dst, b []byte) ([]byte, []byte, error) {
 	var n uint64
 
 	if len(b) == 0 {
-		return b, dst, errors.New("no bytes left reading a string. Malformed data?")
+		return b, dst, ErrUnexpectedSize
 	}
 
 	mustDecode := b[0]&128 == 128 // huffman encoded
 
-	b, n = readInt(7, b)
+	var err error
+	b, n, err = readInt(7, b)
+	if err != nil {
+		return b, dst, err
+	}
+
 	if uint64(len(b)) < n {
 		return b, dst, ErrUnexpectedSize
 	}
 
-	var err error
 	if mustDecode {
 		dst, err = HuffmanDecode(dst, b[:n])
 	} else {
@@ -449,8 +542,10 @@ func readString(dst, b []byte) ([]byte, []byte, error) {
 
 var (
 	ErrUnexpectedSize            = errors.New("unexpected size")
-	ErrDynamicUpdate             = errors.New("dynamic update received after the first header block")
+	ErrDynamicUpdate             = errors.New("dynamic update received after the first header field")
 	ErrDynamicUpdateMaxTableSize = errors.New("dynamic update is over the max table")
+
+	errIntegerOverflow = errors.New("integer past 63 bits")
 )
 
 // appendString writes bytes slice to dst and returns it.

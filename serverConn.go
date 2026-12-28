@@ -32,6 +32,51 @@ const (
 // retrying (x/net retries PROTOCOL_ERROR and REFUSED_STREAM resets).
 var errRequestBodyTooLarge = errors.New("request body too large")
 
+// errHeaderBlockTooLarge closes a connection whose client sent a header
+// block past twice the server's SETTINGS_MAX_HEADER_LIST_SIZE (see
+// handleHeaderFrame). PROTOCOL_ERROR, as x/net's server closes it.
+var errHeaderBlockTooLarge = NewGoAwayError(ProtocolError, "header block too large")
+
+// splitItemSize is what a header list is charged, beyond a field's bytes,
+// for each item fasthttp stores of a field it takes apart as the field is
+// added (splitItems; RequestHeader.setSpecialHeader, v1.50 to v1.69). Each
+// ';'-separated pair of a cookie field becomes an argsKV, two slices and a
+// bool, 56 bytes on a 64-bit platform, and its value gets an allocation of
+// its own, 8 bytes at the least (parseRequestCookies). Each ','-separated
+// name of a trailer field becomes an argsKV and an allocation for the name
+// (v1.50), or a slice, 24 bytes, and an allocation (v1.69)
+// (AddTrailerBytes). Uncharged, a header list of 2-byte items ("a;a;..."
+// or "a,a,...") stored 17 to 37 times what it was counted at.
+const splitItemSize = 64
+
+// cookieName and trailerName are the header fields fasthttp takes apart,
+// whatever their case.
+var (
+	cookieName  = []byte("cookie")
+	trailerName = []byte("trailer")
+)
+
+// splitItems is how many items fasthttp stores one by one of the field
+// k: v, each charged splitItemSize: the ';'-separated pairs of a cookie
+// field, the ','-separated names of a trailer field. 0 for any other
+// field, which fasthttp stores whole.
+func splitItems(k, v []byte) int64 {
+	switch {
+	case bytes.EqualFold(k, cookieName):
+		return int64(bytes.Count(v, []byte{';'}) + 1)
+	case bytes.EqualFold(k, trailerName):
+		return int64(bytes.Count(v, []byte{','}) + 1)
+	}
+
+	return 0
+}
+
+// keptFragmentCap is the most capacity a stream keeps, once its header
+// block has ended, of Stream.previousHeaderBytes, which holds a field that
+// a frame boundary cut until the rest arrives. One long field grows it to
+// up to twice the header list cap and a frame.
+const keptFragmentCap = 4 << 10
+
 type serverConn struct {
 	c net.Conn
 	h fasthttp.RequestHandler
@@ -101,7 +146,7 @@ type serverConn struct {
 	// limit (or the connection's, if higher), so a client that sends its
 	// requests with its preface is not refused for a limit it had not seen.
 	//
-	// ackedFrom is one past the highest stream a HEADERS frame opened
+	// ackedFrom is one past the highest stream a HEADERS frame named
 	// before the client's SETTINGS ACK, math.MaxUint32 until that ACK
 	// (written by readLoop). limitHolds is set by handleStreams, which alone
 	// reads it, at the first stream from ackedFrom on that finds the
@@ -112,9 +157,9 @@ type serverConn struct {
 	// admitted at any count under preAckStreams. A client that writes
 	// several committed streams after its ACK, with fewer than the limit
 	// open, has those past the limit refused: on a limit of 2, HEADERS 1,
-	// ACK, HEADERS 3, 5 and 7 has 3 set limitHolds and 5 and 7 refused. A
-	// client that never comes under the limit after its ACK is held to
-	// preAckStreams for the life of the connection.
+	// ACK, HEADERS 3, 5 and 7, with 1 still open, has 3 set limitHolds and 5
+	// and 7 refused. A client that never comes under the limit after its
+	// ACK is held to preAckStreams for the life of the connection.
 	ackedFrom     uint32
 	preAckStreams uint32
 	limitHolds    bool
@@ -156,6 +201,11 @@ type serverConn struct {
 	// maxBodySize limits the accumulated request body per stream
 	// (fasthttp.Server.MaxRequestBodySize). 0 disables the limit.
 	maxBodySize int
+
+	// maxConnHeaders is ServerConfig.MaxConnHeaderBytes: a new stream is
+	// refused while the open requests hold this much of their header
+	// blocks.
+	maxConnHeaders int64
 
 	// streamBodies runs the handler as soon as a request's headers end and
 	// streams its body in as DATA arrives (fasthttp.Server.StreamRequestBody),
@@ -387,8 +437,10 @@ func (sc *serverConn) readLoop() (err error) {
 	var lastStream uint32
 
 	// inHeaderBlock is set between a HEADERS frame without END_HEADERS and
-	// the CONTINUATION that ends its header block.
+	// the CONTINUATION that ends its header block, the block of stream
+	// blockStream.
 	inHeaderBlock := false
+	var blockStream uint32
 
 	for err == nil {
 		// RFC 9113 §4.2: what the client may send is bounded by the
@@ -411,8 +463,22 @@ func (sc *serverConn) readLoop() (err error) {
 			break
 		}
 
+		// RFC 9113 §4.3 and §6.10: a header block is one run of frames.
+		// Inside it only a CONTINUATION of its own stream may come, and a
+		// CONTINUATION comes nowhere else.
+		if inHeaderBlock && (fr.Type() != FrameContinuation || fr.Stream() != blockStream) {
+			err = NewGoAwayError(ProtocolError, "frame inside a header block")
+		} else if !inHeaderBlock && fr.Type() == FrameContinuation {
+			err = NewGoAwayError(ProtocolError, "CONTINUATION outside a header block")
+		}
+		if err != nil {
+			ReleaseFrameHeader(fr)
+			break
+		}
+
 		if fr.Type() == FrameHeaders || fr.Type() == FrameContinuation {
 			inHeaderBlock = !fr.Flags().Has(FlagEndHeaders)
+			blockStream = fr.Stream()
 		}
 
 		if fr.Stream() != 0 {
@@ -630,6 +696,20 @@ func (sc *serverConn) handleStreams() {
 		return true
 	}
 
+	// heldHeaderBytes is what the open requests hold of their header
+	// blocks (Stream.headerBytes). A request stops counting as its response
+	// ends, when it frees its slot (freeSlot), so a client that opens its
+	// next stream the moment one completes is not refused for the headers
+	// of the one that did.
+	heldHeaderBytes := func() (n int64) {
+		for _, strm := range strms {
+			if atomic.LoadUint32(&strm.slotFreed) == 0 {
+				n += strm.headerBytes
+			}
+		}
+		return n
+	}
+
 	// refused is a refused stream whose header block has not ended yet.
 	var refused *Stream
 
@@ -710,10 +790,11 @@ loop:
 		case strm := <-sc.done:
 			// A handler goroutine finished writing its response.
 			strm.processing = false
-			if strm.body != nil && strm.State() == StreamStateOpen {
+			if strm.State() == StreamStateOpen {
 				// The response is complete while the client is still
-				// uploading a body the handler did not need: stop it
-				// without an error (RFC 9113 §8.1).
+				// uploading a body the handler did not need, or one the
+				// server refused (runRejection): stop it without an error
+				// (RFC 9113 §8.1).
 				sc.writeReset(strm.ID(), NoError)
 			}
 			strm.SetState(StreamStateClosed)
@@ -806,6 +887,7 @@ loop:
 				}
 
 				// if the client has more open streams than the maximum allowed OR
+				//   its open requests hold MaxConnHeaderBytes of headers OR
 				//   the connection is closing, then refuse the stream
 				openStreams := atomic.LoadInt32(&sc.openSlots)
 				limit := sc.st.maxStreams
@@ -816,13 +898,18 @@ loop:
 						limit = sc.preAckStreams
 					}
 				}
-				if openStreams >= int32(limit) || isClosing {
+				held := heldHeaderBytes()
+				if openStreams >= int32(limit) || held >= sc.maxConnHeaders || isClosing {
 					if sc.debug {
-						if isClosing {
+						switch {
+						case isClosing:
 							sc.logger.Printf("Closing the connection. Rejecting stream %d\n", fr.Stream())
-						} else {
+						case openStreams >= int32(limit):
 							sc.logger.Printf("Max open streams reached: %d >= %d\n",
 								openStreams, limit)
+						default:
+							sc.logger.Printf("Header bytes of open requests reached: %d >= %d\n",
+								held, sc.maxConnHeaders)
 						}
 					}
 
@@ -881,13 +968,15 @@ loop:
 						nstrm.origType == FrameHeaders {
 
 						nstrm.SetState(StreamStateClosed)
-						closeStream(strm)
 
 						if sc.debug {
 							sc.logger.Printf("Cancelling stream in idle state: %d\n", nstrm.ID())
 						}
 
 						sc.writeReset(nstrm.ID(), StreamCanceled)
+
+						// Last: closeStream releases nstrm to its pool.
+						closeStream(nstrm)
 
 						continue
 					}
@@ -898,6 +987,13 @@ loop:
 				if sc.maxIdleTimer != nil {
 					sc.rearm(sc.maxIdleTimer, sc.maxIdleTime)
 				}
+			}
+
+			// Trailers of a request whose handler has not started (a
+			// buffered body) are stored only within what the open
+			// requests leave of MaxConnHeaderBytes (handleHeaderFrame).
+			if fr.Type() == FrameHeaders && strm.headersFinished && !strm.processing {
+				strm.trailerRoom = sc.maxConnHeaders - heldHeaderBytes()
 			}
 
 			readTimeout := strm.readTimeout
@@ -916,8 +1012,12 @@ loop:
 					if !strm.processing {
 						strm.processing = true
 						sc.handlersWG.Add(1)
-						go sc.runRejection(strm)
+						go sc.runRejection(strm, fasthttp.StatusRequestEntityTooLarge, "request body too large")
 					}
+
+					// A frame that ends the request half-closes the
+					// stream, so the done path sends it no reset.
+					handleState(fr, strm)
 
 					continue
 				}
@@ -930,6 +1030,18 @@ loop:
 
 			if strm.body != nil && strm.State() == StreamStateHalfClosed {
 				strm.body.finish()
+			}
+
+			// RFC 9113 §10.5.1: a request whose header list went past the
+			// server's SETTINGS_MAX_HEADER_LIST_SIZE is answered 431 as
+			// soon as its headers end, in place of its handler, as x/net's
+			// server answers it. A 431 is an HTTP error the client shows,
+			// where a reset of REFUSED_STREAM or PROTOCOL_ERROR is one
+			// x/net's client retries the request on.
+			if strm.headersTooLarge && strm.headersFinished && !strm.processing && strm.State() != StreamStateClosed {
+				strm.processing = true
+				sc.handlersWG.Add(1)
+				go sc.runRejection(strm, fasthttp.StatusRequestHeaderFieldsTooLarge, "request header fields too large")
 			}
 
 			switch strm.State() {
@@ -1109,14 +1221,21 @@ var ctxPool = sync.Pool{
 // body stream still open (its handler, or the write of its response,
 // panicked) is closed now, so what its Close gives back is not held until
 // the pool hands the ctx to another stream, or for good when the pool drops
-// it. The pooled ctx keeps nothing of its request: its headers and bodies,
-// a request body stream and the connection state it points to, its user
-// values.
+// it. The pooled ctx keeps none of its request's content: its headers and
+// bodies, a request body stream and the connection state it points to, its
+// user values. It keeps the capacity of its header and body buffers until
+// it serves another request or the pool drops it, as fasthttp's own pooled
+// ctx does without ReduceMemoryUsage (createStream's Init2). A stream does
+// not keep a long field's buffer (keptFragmentCap).
 func releaseStream(strm *Stream) {
 	ctx := strm.ctx
 	ctx.ResetUserValues()
 	ctx.Request.Reset()
 	ctx.Response.Reset()
+
+	if cap(strm.previousHeaderBytes) > keptFragmentCap {
+		strm.previousHeaderBytes = nil
+	}
 
 	ctxPool.Put(ctx)
 	streamPool.Put(strm)
@@ -1158,6 +1277,12 @@ func (sc *serverConn) handleFrame(strm *Stream, fr *FrameHeader) error {
 				return NewGoAwayError(ProtocolError, "END_HEADERS received on an incomplete stream")
 			}
 
+			// The block is over: a buffer a long field grew is not held for
+			// the life of the request.
+			if cap(strm.previousHeaderBytes) > keptFragmentCap {
+				strm.previousHeaderBytes = nil
+			}
+
 			// calling req.URI() triggers a URL parsing, so because of that we need to delay the URL parsing.
 			// Trailers of a request whose handler already runs leave the
 			// request alone.
@@ -1187,6 +1312,11 @@ func (sc *serverConn) handleFrame(strm *Stream, fr *FrameHeader) error {
 		if strm.State() == StreamStateClosed {
 			// We reset this stream (e.g. cancelled mid-handler); the
 			// client's remaining DATA races the RST (RFC 7540 §5.1).
+			return nil
+		}
+
+		if strm.headersTooLarge {
+			// The request is answered 431: its body is dropped.
 			return nil
 		}
 
@@ -1327,7 +1457,47 @@ func (sc *serverConn) handleHeaderFrame(strm *Stream, fr *FrameHeader) error {
 		return NewGoAwayError(ProtocolError, "stream that depends on itself")
 	}
 
-	b := append(strm.previousHeaderBytes, fr.Body().(FrameWithHeaders).Headers()...)
+	// RFC 9113 §6.5.2 and §10.5.1: the server takes at most its
+	// SETTINGS_MAX_HEADER_LIST_SIZE of the header list of each header
+	// block, counted as RFC 7541 §4.1 counts a dynamic-table entry: each
+	// field's name and value and 32. That counts what a block decodes to,
+	// not its bytes on the wire: an indexed field is one byte for an entry
+	// of up to the dynamic table's size. The fields past the cap are
+	// decoded all the same, so the dynamic table stays in step with the
+	// client, but not stored, and the request is answered 431 once its
+	// headers end (handleStreams). The cap is on what storing the block
+	// costs (headerListCost): a cookie or trailer field is also charged
+	// splitItemSize for each item fasthttp stores of it. Trailers of a
+	// request whose handler has not started (a buffered body) are also held
+	// to what the connection's open requests leave of MaxConnHeaderBytes
+	// (Stream.trailerRoom): past it they are not stored either, and the
+	// request is answered 431. A block that runs past twice the cap,
+	// counted as RFC 7541 counts it, closes the connection, however many
+	// CONTINUATION frames carry it: that bounds what one block makes the
+	// server decode, and the bytes of a field still to come in a later
+	// frame, which it holds. Twice is x/net's margin: it closes the
+	// connection on a fragment longer than twice what is left of the cap,
+	// and holds at most twice the cap of an unfinished field.
+	if fr.Type() == FrameHeaders {
+		strm.headerListSize = 0
+		strm.headerListCost = 0
+	}
+	// int64: twice a cap of 2^30 or more is past a 32-bit int.
+	limit := int64(sc.st.MaxHeaderListSize())
+
+	// An empty fragment adds nothing: the field still to come from the last
+	// one is not decoded again, as x/net's decoder returns at once on an
+	// empty fragment.
+	frag := fr.Body().(FrameWithHeaders).Headers()
+	if len(frag) == 0 {
+		return nil
+	}
+
+	b := append(strm.previousHeaderBytes, frag...)
+	if strm.headerListSize+int64(len(b)) > 2*limit {
+		return errHeaderBlockTooLarge
+	}
+
 	hf := AcquireHeaderField()
 	req := &strm.ctx.Request
 	if strm.processing {
@@ -1340,12 +1510,12 @@ func (sc *serverConn) handleHeaderFrame(strm *Stream, fr *FrameHeader) error {
 	var err error
 
 	strm.previousHeaderBytes = strm.previousHeaderBytes[:0]
-	fieldsProcessed := 0
 
 	for len(b) > 0 {
 		pb := b
 
-		b, err = sc.dec.nextField(hf, strm.headerBlockNum, fieldsProcessed, b)
+		// No field of the block decoded yet: each one adds at least 32.
+		b, err = sc.dec.nextField(hf, strm.headerListSize == 0, b)
 		if err != nil {
 			if errors.Is(err, ErrUnexpectedSize) && len(pb) > 0 {
 				err = nil
@@ -1358,6 +1528,25 @@ func (sc *serverConn) handleHeaderFrame(strm *Stream, fr *FrameHeader) error {
 		}
 
 		k, v := hf.KeyBytes(), hf.ValueBytes()
+
+		size := int64(len(k) + len(v) + 32)
+		strm.headerListSize += size
+		if strm.headerListSize > 2*limit {
+			err = errHeaderBlockTooLarge
+			break
+		}
+
+		size += splitItemSize * splitItems(k, v)
+		strm.headerListCost += size
+		if strm.headerListCost > limit ||
+			strm.headersFinished && !strm.processing && strm.headerListCost > strm.trailerRoom {
+			strm.headersTooLarge = true
+			continue
+		}
+		if !strm.processing {
+			strm.headerBytes += size
+		}
+
 		if !hf.IsPseudo() &&
 			!bytes.Equal(k, StringUserAgent) &&
 			!bytes.Equal(k, StringContentType) {
@@ -1391,11 +1580,7 @@ func (sc *serverConn) handleHeaderFrame(strm *Stream, fr *FrameHeader) error {
 		default:
 			return NewGoAwayError(ProtocolError, fmt.Sprintf("unknown header field %s", k))
 		}
-
-		fieldsProcessed++
 	}
-
-	strm.headerBlockNum++
 
 	return err
 }
@@ -1502,10 +1687,12 @@ func (sc *serverConn) acquireSendCredit(strm *Stream, max int) int {
 	}
 }
 
-// runRejection writes a 413 for a stream whose request body exceeded
-// maxBodySize, then resets the stream with NO_ERROR so the client stops
-// uploading. Runs in its own goroutine; signals completion via sc.done.
-func (sc *serverConn) runRejection(strm *Stream) {
+// runRejection answers a request the server refuses to serve with status
+// and msg: a 413 for a body past maxBodySize, a 431 for a header list past
+// SETTINGS_MAX_HEADER_LIST_SIZE. A client still sending its body is reset
+// with NO_ERROR once the response is out (handleStreams, on done). Runs in
+// its own goroutine; signals completion via sc.done.
+func (sc *serverConn) runRejection(strm *Stream, status int, msg string) {
 	defer sc.handlersWG.Done()
 	defer func() {
 		if err := recover(); err != nil {
@@ -1517,11 +1704,10 @@ func (sc *serverConn) runRejection(strm *Stream) {
 
 	ctx := strm.ctx
 	ctx.Response.Reset()
-	ctx.SetStatusCode(fasthttp.StatusRequestEntityTooLarge)
-	ctx.SetBodyString("request body too large")
+	ctx.SetStatusCode(status)
+	ctx.SetBodyString(msg)
 
 	sc.writeResponse(strm)
-	sc.writeReset(strm.ID(), NoError)
 }
 
 // handleEndRequest dispatches the finished request to the handler.

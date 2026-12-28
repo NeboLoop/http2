@@ -42,8 +42,27 @@ type Stream struct {
 	scheme              []byte
 	previousHeaderBytes []byte
 
-	// keeps track of the number of header blocks received
-	headerBlockNum int
+	// headerListSize is what the header block being received has decoded
+	// to, counted as serverConn.handleHeaderFrame counts it.
+	headerListSize int64
+	// headerListCost is headerListSize with what fasthttp stores of a
+	// cookie or trailer field beyond its bytes (splitItemSize): what
+	// storing the block costs.
+	headerListCost int64
+	// headerBytes is what the request holds of its header blocks, the
+	// cost of each field stored in it, counted against the connection's
+	// ServerConfig.MaxConnHeaderBytes.
+	headerBytes int64
+	// trailerRoom is the most the request's trailers may cost and be
+	// stored: ServerConfig.MaxConnHeaderBytes less what the connection's
+	// open requests held as they arrived. Set by handleStreams while the
+	// handler has not started.
+	trailerRoom int64
+	// headersTooLarge is set once a header block of the request cost more
+	// than the server's SETTINGS_MAX_HEADER_LIST_SIZE, or its trailers
+	// more than trailerRoom: the request is answered 431 and its body
+	// dropped.
+	headersTooLarge bool
 
 	// original type
 	origType        FrameType
@@ -101,7 +120,11 @@ func NewStream(id uint32, win int32) *Stream {
 	strm.ctx = nil
 	strm.scheme = []byte("https")
 	strm.origType = 0
-	strm.headerBlockNum = 0
+	strm.headerListSize = 0
+	strm.headerListCost = 0
+	strm.headerBytes = 0
+	strm.trailerRoom = 0
+	strm.headersTooLarge = false
 	strm.processing = false
 	strm.sendQuota = 0
 	strm.cancelled = false
