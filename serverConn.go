@@ -1425,6 +1425,7 @@ func (sc *serverConn) runHandler(strm *Stream) {
 	defer func() {
 		if err := recover(); err != nil {
 			sc.logger.Printf("handler panicked: %s\n%s\n", err, debug.Stack())
+			sc.cutResponse(strm)
 		}
 
 		sc.handlerDone(strm)
@@ -1573,13 +1574,16 @@ func (sc *serverConn) writeResponse(strm *Stream) {
 		streamWriter.strm = strm
 		streamWriter.sc = sc
 		streamWriter.size = int64(ctx.Response.Header.ContentLength())
-		_ = ctx.Response.BodyWriteTo(streamWriter)
+		err := ctx.Response.BodyWriteTo(streamWriter)
 
-		// For unknown-length streams (chunked), neither ReadFrom nor Write
-		// can reliably set END_STREAM because they don't know when the last
-		// chunk arrives. Send an empty DATA frame with END_STREAM after all
-		// body data has been written.
-		if streamWriter.size < 0 && !streamWriter.endStreamSent {
+		// The frame that reaches a known length ends the stream itself. For
+		// an unknown length (chunked), neither ReadFrom nor Write knows which
+		// chunk is the last, so an empty DATA frame with END_STREAM follows
+		// the body, and only a body read to its end: one that failed, or fell
+		// short of its length, is cut.
+		switch {
+		case streamWriter.endStreamSent:
+		case err == nil && streamWriter.size <= 0:
 			fr := AcquireFrameHeader()
 			fr.SetStream(strm.ID())
 			data := AcquireFrame(FrameData).(*Data)
@@ -1587,12 +1591,30 @@ func (sc *serverConn) writeResponse(strm *Stream) {
 			data.SetPadding(false)
 			fr.SetBody(data)
 			sc.pushResponse(strm, fr)
+		default:
+			sc.cutResponse(strm)
 		}
 
 		releaseStreamWrite(streamWriter)
 	} else {
 		sc.writeData(strm, ctx.Response.Body())
 	}
+}
+
+// cutResponse resets a stream whose response could not be written whole, so
+// the client reads a failed response, never a short one as complete (RFC 9113
+// §8.1: END_STREAM says the response is whole). A stream already reset, by
+// the client or by the server, is left as it is.
+func (sc *serverConn) cutResponse(strm *Stream) {
+	sc.fcMu.Lock()
+	cancelled := strm.cancelled
+	sc.fcMu.Unlock()
+	if cancelled {
+		return
+	}
+
+	sc.freeSlot(strm)
+	sc.writeReset(strm.ID(), InternalError)
 }
 
 var (
