@@ -3,6 +3,7 @@ package http2
 import (
 	"bufio"
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -31,6 +32,22 @@ const (
 // rather than a bare reset: clients surface the HTTP error instead of
 // retrying (x/net retries PROTOCOL_ERROR and REFUSED_STREAM resets).
 var errRequestBodyTooLarge = errors.New("request body too large")
+
+const (
+	// pingEvery is how many response bytes go out between two PINGs, so a
+	// client still receiving what the kernel's send buffer holds (megabytes)
+	// shows its progress with an ACK at every step.
+	pingEvery = 512 << 10
+
+	// maxSilence is how many idle times in a row may pass without any sign
+	// of progress (serverConn.progress) before a client that has not
+	// received its responses is taken for dead.
+	maxSilence = 5
+
+	// lingerTime bounds the wait for the client to close its side of a
+	// connection the server has ended (endConn).
+	lingerTime = 5 * time.Second
+)
 
 type serverConn struct {
 	c net.Conn
@@ -151,7 +168,25 @@ type serverConn struct {
 	// As highlighted, PING/PONG frames are completely excluded.
 	//
 	// Therefore, a client that didn't send a request for more than `maxIdleTime` will see it's connection closed.
+	// One still receiving a response is not idle, however long that takes (delivered).
 	maxIdleTime time.Duration
+
+	// Whether the client has received every response. A finished stream only
+	// says its frames were queued: the kernel may still be sending them for
+	// minutes. Frames are read in order, so the ACK of a PING queued after a
+	// response's last frame says the client has read that response. A PING
+	// carries ended as it was before the PING was queued, and its ACK
+	// brings it back.
+	ended atomic.Uint64 // responses whose last frame was queued
+	acked atomic.Uint64 // the highest ended a PING ACK brought back
+
+	// sincePing counts the response bytes queued since the last PING.
+	sincePing atomic.Int64
+
+	// progress is when the client last took or confirmed something, in Unix
+	// nanoseconds: a response frame written, or any frame received but its
+	// own PINGs, which say nothing of what it has received.
+	progress atomic.Int64
 
 	// maxBodySize limits the accumulated request body per stream
 	// (fasthttp.Server.MaxRequestBodySize). 0 disables the limit.
@@ -190,18 +225,43 @@ func (sc *serverConn) closeIdleConn() {
 	// streaming) are still doing useful work without ever starting a new
 	// request. Never close a connection with active streams.
 	if atomic.LoadInt32(&sc.activeStreams) > 0 {
-		sc.rearm(sc.maxIdleTimer, sc.maxIdleTime)
+		sc.rearm(&sc.maxIdleTimer, sc.maxIdleTime)
 		return
 	}
-	if sc.timersAreStopped() {
+	if !sc.delivered() {
+		silent := time.Since(time.Unix(0, sc.progress.Load()))
+		if silent < maxSilence*sc.maxIdleTime {
+			sc.rearm(&sc.maxIdleTimer, sc.maxIdleTime)
+			if sc.pingInterval <= 0 {
+				sc.writePing()
+			}
+			return
+		}
+	}
+	// Stopped before closer is closed: a request arriving now would re-arm
+	// the idle timer, and closer is closed once.
+	if !sc.stopTimers() {
 		return
 	}
 
+	// A client that takes nothing more must not hold the writer.
+	_ = sc.c.SetWriteDeadline(time.Now().Add(lingerTime))
 	sc.writeGoAway(NoError, "connection has been idle for a long time", false)
 	if sc.debug {
 		sc.logger.Printf("Connection is idle. Closing\n")
 	}
 	close(sc.closer)
+}
+
+// delivered reports whether the client has received every response. Only
+// meaningful with no stream active: a handler counts its response in ended
+// before its stream is released.
+func (sc *serverConn) delivered() bool {
+	return sc.acked.Load() >= sc.ended.Load()
+}
+
+func (sc *serverConn) progressed() {
+	sc.progress.Store(time.Now().UnixNano())
 }
 
 func (sc *serverConn) Handshake() error {
@@ -215,7 +275,9 @@ func (sc *serverConn) Serve() error {
 	sc.connSendQuota = int64(defaultWindowSize)
 	sc.initialStreamWin = int64(sc.clientS.MaxWindowSize())
 	sc.done = make(chan *Stream, sc.st.maxStreams)
+	sc.progressed()
 
+	sc.timersMu.Lock()
 	if sc.maxIdleTime > 0 {
 		sc.maxIdleTimer = time.AfterFunc(sc.maxIdleTime, sc.closeIdleConn)
 	}
@@ -226,6 +288,7 @@ func (sc *serverConn) Serve() error {
 	if sc.pingInterval > 0 {
 		sc.pingTimer = time.AfterFunc(sc.pingInterval, sc.sendPingAndSchedule)
 	}
+	sc.timersMu.Unlock()
 
 	defer func() {
 		if err := recover(); err != nil {
@@ -235,11 +298,14 @@ func (sc *serverConn) Serve() error {
 
 	go func() {
 		// defer closing the connection in the writeLoop in case the writeLoop panics
+		graceful := false
 		defer func() {
-			_ = sc.c.Close()
+			if !graceful {
+				_ = sc.c.Close()
+			}
 		}()
 
-		sc.writeLoop()
+		graceful = sc.writeLoop() && sc.endConn()
 	}()
 
 	sc.streamsDone = make(chan struct{})
@@ -324,8 +390,34 @@ func (sc *serverConn) closeWriter() {
 	sc.writerMu.Unlock()
 }
 
+// endConn ends the server's side of the connection once everything is
+// written, and leaves the read loop to discard what the client still sends
+// until it closes its own side, for lingerTime at most. Closing at once would
+// answer a frame already on its way (a PING ACK, a WINDOW_UPDATE) with a TCP
+// reset, which can take from the client what it has not read yet. Reports
+// false when the connection cannot be ended one side at a time.
+func (sc *serverConn) endConn() bool {
+	c, ok := sc.c.(interface{ CloseWrite() error })
+	if !ok || sc.c.SetReadDeadline(time.Now().Add(lingerTime)) != nil {
+		return false
+	}
+
+	return c.CloseWrite() == nil
+}
+
 func (sc *serverConn) close() {
+	sc.stopTimers()
+	sc.maxRequestTimer.Stop()
+}
+
+// stopTimers stops the idle and ping timers for good. Reports false when
+// they already were.
+func (sc *serverConn) stopTimers() bool {
 	sc.timersMu.Lock()
+	defer sc.timersMu.Unlock()
+	if sc.timersStopped {
+		return false
+	}
 	sc.timersStopped = true
 	if sc.pingTimer != nil {
 		sc.pingTimer.Stop()
@@ -334,15 +426,20 @@ func (sc *serverConn) close() {
 	if sc.maxIdleTimer != nil {
 		sc.maxIdleTimer.Stop()
 	}
-	sc.timersMu.Unlock()
 
-	sc.maxRequestTimer.Stop()
+	return true
 }
 
 func (sc *serverConn) handlePing(ping *Ping) {
 	fr := AcquireFrameHeader()
-	ping.SetAck(true)
-	fr.SetBody(ping)
+
+	// The ACK is its own frame: the read loop releases ping as this returns,
+	// and the next PING to take it from the pool, on any connection, would
+	// write over the one still queued.
+	ack := AcquireFrame(FramePing).(*Ping)
+	ack.SetData(ping.Data())
+	ack.SetAck(true)
+	fr.SetBody(ack)
 
 	sc.push(fr)
 }
@@ -351,7 +448,10 @@ func (sc *serverConn) writePing() {
 	fr := AcquireFrameHeader()
 
 	ping := AcquireFrame(FramePing).(*Ping)
-	ping.SetCurrentTime()
+	var data [8]byte
+	binary.BigEndian.PutUint64(data[:], sc.ended.Load())
+	ping.SetData(data[:])
+	sc.sincePing.Store(0)
 
 	fr.SetBody(ping)
 
@@ -411,6 +511,10 @@ func (sc *serverConn) readLoop() (err error) {
 			break
 		}
 
+		if ping, ok := fr.Body().(*Ping); !ok || ping.IsAck() {
+			sc.progressed()
+		}
+
 		if fr.Type() == FrameHeaders || fr.Type() == FrameContinuation {
 			inHeaderBlock = !fr.Flags().Has(FlagEndHeaders)
 		}
@@ -464,6 +568,8 @@ func (sc *serverConn) readLoop() (err error) {
 			ping := fr.Body().(*Ping)
 			if !ping.IsAck() {
 				sc.handlePing(ping)
+			} else if n := binary.BigEndian.Uint64(ping.Data()); n > sc.acked.Load() {
+				sc.acked.Store(n)
 			}
 		case FrameGoAway:
 			ga := fr.Body().(*GoAway)
@@ -896,7 +1002,7 @@ loop:
 				}
 
 				if sc.maxIdleTimer != nil {
-					sc.rearm(sc.maxIdleTimer, sc.maxIdleTime)
+					sc.rearm(&sc.maxIdleTimer, sc.maxIdleTime)
 				}
 			}
 
@@ -1454,10 +1560,10 @@ func (sc *serverConn) freeSlot(strm *Stream) {
 // stream frees its slot first: the client may open its next stream as soon
 // as it reads that frame, before this handler has reported done.
 func (sc *serverConn) pushResponse(strm *Stream, fr *FrameHeader) bool {
-	end := false
+	end, size := false, 0
 	switch b := fr.Body().(type) {
 	case *Data:
-		end = b.EndStream()
+		end, size = b.EndStream(), len(b.Data())
 	case *Headers:
 		end = b.EndStream()
 	}
@@ -1466,7 +1572,18 @@ func (sc *serverConn) pushResponse(strm *Stream, fr *FrameHeader) bool {
 		sc.freeSlot(strm)
 	}
 
-	return sc.push(fr)
+	if !sc.push(fr) {
+		return false
+	}
+	if end {
+		// After the push: a PING that carries this count is behind the frame.
+		sc.ended.Add(1)
+	}
+	if sc.sincePing.Add(int64(size)) >= pingEvery && sc.maxIdleTime > 0 {
+		sc.writePing()
+	}
+
+	return true
 }
 
 // acquireSendCredit blocks until send flow-control credit is available for
@@ -1806,25 +1923,22 @@ func (sc *serverConn) writeData(strm *Stream, body []byte) {
 func (sc *serverConn) sendPingAndSchedule() {
 	sc.writePing()
 
-	sc.rearm(sc.pingTimer, sc.pingInterval)
+	sc.rearm(&sc.pingTimer, sc.pingInterval)
 }
 
-// rearm resets t to fire after d, unless close() has stopped the timers.
-func (sc *serverConn) rearm(t *time.Timer, d time.Duration) {
+// rearm resets t to fire after d, unless the timers were stopped. t is read
+// under timersMu: a timer may fire before Serve has stored it.
+func (sc *serverConn) rearm(t **time.Timer, d time.Duration) {
 	sc.timersMu.Lock()
 	defer sc.timersMu.Unlock()
 	if !sc.timersStopped {
-		t.Reset(d)
+		(*t).Reset(d)
 	}
 }
 
-func (sc *serverConn) timersAreStopped() bool {
-	sc.timersMu.Lock()
-	defer sc.timersMu.Unlock()
-	return sc.timersStopped
-}
-
-func (sc *serverConn) writeLoop() {
+// writeLoop writes the queued frames until the writer is closed. Reports
+// whether every one of them was written, with the connection still good.
+func (sc *serverConn) writeLoop() bool {
 	buffered := 0
 
 	for fr := range sc.writer {
@@ -1838,6 +1952,10 @@ func (sc *serverConn) writeLoop() {
 			buffered = 0
 		} else if err == nil {
 			buffered++
+		}
+
+		if err == nil && (fr.Type() == FrameData || fr.Type() == FrameHeaders) {
+			sc.progressed()
 		}
 
 		ReleaseFrameHeader(fr)
@@ -1856,9 +1974,11 @@ func (sc *serverConn) writeLoop() {
 				ReleaseFrameHeader(fr)
 			}
 
-			return
+			return false
 		}
 	}
+
+	return true
 }
 
 func (sc *serverConn) handleSettings(st *Settings) {
