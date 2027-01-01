@@ -88,6 +88,11 @@ func ConfigureClient(c *fasthttp.HostClient, opts ClientOpts) error {
 //   os.ErrDeadlineExceeded.
 // - IdleTimeout: Will close the connection if the client doesn't send a request
 //   within the IdleTimeout. This option ignores any PING/PONG mechanism.
+//   A client still receiving a response is not idle, however long that takes:
+//   the server learns from its PINGs' ACKs what the client has received, and
+//   so sends some with every long response, whatever the PingInterval. A
+//   client that has not received everything and shows no progress at all for
+//   five times the IdleTimeout is closed too.
 //   To disable the option you can set it to zero. No value is taken by default,
 //   which means that by default ALL connections are open until either endpoint
 //   closes the connection.
